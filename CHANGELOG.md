@@ -2,6 +2,278 @@
 
 ## Unreleased
 
+- The `assets` item of the `app lift` checklist no longer warns about reads of the machine's own
+  files (`/proc/`, `/sys/`, `/dev/`, `/etc/`, `/usr/`, `/var/`, `/run/`): they cannot be embedded
+  or shipped, and the warning hid the ones that can (#916, #917 by @AyhamJo7).
+- `gate`'s `unsafe` check says `no unsafe code` for zero uses and reports one documented use in the
+  singular (#857, #909 by @SPD-RYUK).
+- CLI help and MCP initialization instructions tell users to skip `shadow` for PHP, C#,
+  PowerShell, and Swift units (#874, #907 by @SPD-RYUK).
+- When a profile finds no hot functions, `go` suggests a workload that spends more time in the
+  repository's own code (#852, #905 by @SPD-RYUK).
+- `package --dry-run` says what it counts: "Would write 12 files for add-rs@1.0.0", and "1 file"
+  for one (#841, #913 by @aaas72).
+- `diff --profile android` on a crate that is not Java or Kotlin says `--profile android needs a
+  JVM crate`, not that on-device recording does (#849, #894 by @SPD-RYUK).
+- `record`'s coverage line says "1 more file" instead of "1 more files" (#886, #919 by
+  @Harsh28-raj).
+- The report card counts one recorded case in the singular in its headline and label (#887, #890
+  by @XiaoBinGan).
+- The directory plugin's description names PowerShell and Swift among the languages and in the
+  shadow exceptions (#846, #923 by @aaas72).
+- The MCP `record` tool's `inputs` description mentions `"kwargs"` for Python and Ruby arguments
+  passed by keyword (#880, #903 by @OnurrUgur).
+- HTTP reads behind `app record`, `app replay` and `app shadow` retry a read that a signal
+  interrupts (`Interrupted system call`) until the request's deadline, where one interrupted read
+  used to fail the case with `no response: Interrupted system call` (#912 by @abiramcodes).
+- `analyze --whole-app` reads a Gemfile group written with braces (`group :test { ... }` or
+  `group(:test) { ... }`) as a group; its closing `}` never closed it before, so every later gem
+  was read as a development dependency (#875, #912 by @abiramcodes).
+- `disable` lists only the functions the removed block had switched on: after `enable --only add`
+  it said `greet` was back in the original too, though it was never on (#832, #912 by @abiramcodes).
+- `enable` on a language it cannot switch in place (Go, C and the others) gives the shadow-module
+  error at once, instead of building, diffing and asking for the cases to pass (#837, #912 by @abiramcodes).
+- `record --module` and `diff --module` refuse a crate that is not TS/JS before anything runs
+  (#833, #912 by @abiramcodes).
+- PowerShell `<# ... #>` comment-based help no longer counts as lines of code in `analyze`, `map`
+  and `gate`'s size check (#834, #912 by @abiramcodes).
+- Mail recorded with `--effects smtp` decodes `windows-1252` and `cp1252` as windows-1252, so `€`,
+  `“` and `”` are no longer stored as control characters; a header with multibyte text next to an
+  encoded word no longer panics the decoder (#836, #912 by @abiramcodes).
+- `rules` on a folder that does not exist fails with `no folder <path>` and creates nothing; the
+  MCP `rules` tool checks the same way (#831, #912 by @abiramcodes).
+- `diff`, `app replay` and `app shadow` count distinct failing cases in their `N distinct
+  differences in M cases:` line, so one case that differs in two ways is one case (#830, #912 by @abiramcodes).
+- The sandbox environment test compares variables by name and no longer prints the environment
+  when it fails, so a failing run cannot show tokens (#910, #911 by @AyhamJo7).
+- `app record` without examples or inputs names its one run in the summary ("1 run with no
+  arguments", `no_args` in `--json`); `app replay --port` on a CLI recording fails instead of being
+  ignored; `setup --remove` says "Removed rust-anything from" and its columns line up for Claude
+  Code; the `remove` field of `app record --inputs` is in the help, the docs and the error message
+  (#838, #839, #840, #851, #893 by @abiramcodes).
+- `record --sandbox` and `app record --sandbox` (MCP `record` and `app_record`: `sandbox`) run
+  the original with no network, its repository read-only and CPU and memory limits:
+  bubblewrap on Linux (`--unshare-net`, the file system read-only apart from the run's scratch
+  and work folders), sandbox-exec on macOS (writes refused in the repository, loopback kept for
+  `--http` and effect sinks, no memory limit). A missing tool fails with its install command
+  instead of recording unsandboxed, and `doctor` has a `sandbox` line.
+- An audit log of every change to what runs in production. `enable` (with `--only`, `--partial`
+  or `--force`), `disable`, `app wire`, `app lift` and `go` append a line to
+  `<repo>/rust/audit.jsonl`, and every `gate` appends its result: the time in UTC, the command,
+  the unit and crate, the functions switched, gate's pass or fail with check and case counts, the
+  rust-anything version and the repository's git commit, never a user name or email. A forced
+  `enable` is marked `"forced": true`. The file is only appended to. `rust-anything log <repo>`
+  (`--json`, and the MCP `log` tool) reads it, and `map` has a "Last change" column.
+
+- Swift units: `analyze` reads SwiftPM packages (targets, `.package(url:)` dependencies mapped to
+  crates, SwiftUI/UIKit files set aside as UI) and flags Swift's traps, grapheme-counted strings
+  and `Double` formatting; `bridge`, `record`, `build`, `diff` and `gate` cover a file's top-level
+  functions with `String`, integer, `Double`, `Bool`, optional, array and `[String: T]` types and
+  `throws`. The generated `swift/<Crate>.swift` keeps each function's labels and defaults and
+  calls Rust through a C module map; `record` compiles a driver with `swiftc` and keeps an `Int`
+  overflow as a trap, which a port matches by panicking (Swift crates build with
+  `overflow-checks`). `doctor` checks for `swiftc`. No `shadow`, `--batch`, `bench` or `profile`
+  for Swift yet (#200).
+- A port that imports `PathBuf` (`use std::path::PathBuf;`) and uses it in a signature gets
+  bindings that compile: like `Value` and `HashMap`, the bare name is read with its path
+  (`std::path::PathBuf`) where the bindings repeat the port's types (#891, #892 by @AyhamJo7).
+- `record` refuses to leave a secret in `cases.jsonl`. A recorded function that returned the
+  value of an environment variable such as `API_TOKEN` or `DB_PASSWORD` wrote it into the file
+  the workflow says to commit. When the recording holds the value (8 characters or more) of a
+  variable whose name says secret (also when the driver escaped it, as Go does `<`), `record`
+  removes the file, or empties it where the folder does not allow that, and fails, naming the
+  variable and the functions, never the value (#869, #870 by @AyhamJo7).
+- `record`'s coverage line (and `gate`'s coverage check) says `ran 1 of the original's 1 line`
+  for a one-line unit, not "1 lines" (#855, #885 by @XiaoBinGan).
+- Two Python units now link into one front door. Every bridged Python crate defined
+  `PyInit__native`, so a release build with two of them failed with `duplicate symbol`. The
+  module is behind a `python-module` cargo feature (on by default; `refresh` adds it to older
+  crates), and `app wire` depends on the unit with `default-features = false` (#882, #883 by
+  @AyhamJo7).
+- `bridge` writes the repository root of a crate inside its repository as a relative path
+  (`"root": "../.."`), where it wrote the absolute one. The manifest is committed with the
+  crate, and the absolute path held the machine's user and folder layout and pointed nowhere
+  in a clone (#871, #872 by @AyhamJo7).
+- The MCP server's `initialize` instructions open with the CLI's own summary, naming all ten
+  languages, instead of "Incremental TS/JS to Rust migration" (#844, #866 by @jay23606).
+- `record --pin-clock` on a unit it does not cover names the language and the bridge in words
+  (`this crate is TypeScript/JavaScript with the wasm-bindgen bridge`), not by their Rust names
+  (`Ts with the Wasm bridge`) (#850, #865 by @jay23606).
+- `doctor` checks for the Android SDK's `d8` and `android.jar` (an optional "Android build-tools"
+  line, also in `doctor --json`), which `record --profile android` needs on a device. A machine
+  without them passed `doctor` and failed at record time (#843, #863 by @jay23606).
+- `record --inputs` refuses a line with `"kwargs"` on a unit whose language has no keyword
+  arguments, naming the file and line and saying to pass them in `"args"`. On a TS/JS unit the
+  keyword arguments were dropped without a word and the case was recorded at the defaults
+  (#842, #868 by @jay23606).
+- `diff` and `app replay` keep the digits of a quoted key when they group mismatches by path:
+  `$["a[3]"]` was read as `$["a[]"]`, so a difference under the key `a[3]` was counted together
+  with one under `a[4]`. Unit tests now cover `first_difference`, `key_path`, `without_indices`,
+  and Python's `requirement_name` and `normalized_name` (#858, #859, #867 by @abiramcodes).
+- `map` with one changed unit says `**1 changed upstream** since it was recorded: re-record it`,
+  not "since they were recorded: re-record them" (#853, #864 by @jay23606).
+- `analyze --whole-app` reads a Gemfile's `group(:test) do` (the parenthesized form) as a group,
+  so the gems inside it are development dependencies, as with `group :test do`. They were listed
+  as runtime dependencies (#835, #862 by @tony88pisa).
+- `bench` on a unit with one function says `0 of 1 function at least 1.1x faster` and "this
+  function together with its callers", not "functions" and "these functions" (#856, #861 by
+  @jay23606).
+- `app record` counts a single trap in the singular: a recording with one trap said
+  `(…, 1 traps)` (#854, #860 by @XiaoBinGan).
+- Java and Kotlin: `bridge` follows calls inside the unit. A function that calls one kept in the
+  original for taking or returning an object of a class (a singleton's `instance()`, say), directly
+  or through others, stays too, with a reason that names the chain
+  (``calls `instance`, which uses the class `Config` ``). It used to be scaffolded as a pure
+  function while its result depended on the app state behind that object. `analyze` counts
+  bridgeable exports by the same rule, and `profile` (so `go`) applies it within each file. A
+  function kept for its signature alone (overloaded, takes a callback) keeps no caller (#745,
+  reported by @ammar-alfifi).
+- `analyze` also flags TS/JS unary `~` and bitwise assignment operators (`&=`, `|=`, `^=`, `<<=`,
+  `>>=`, `>>>=`) as `Number semantics`, alongside the binary bitwise operators: all of them
+  truncate `f64` numbers to 32-bit integers (#789 by @brixtonpham).
+- `analyze` no longer lists a Python project's own modules as PyPI dependencies when a script
+  imports them from its own folder (`import _kit` next to `_kit.py`) or from a folder it puts on
+  `sys.path` itself. They were reported as packages of unknown fit (`-kit`), each with a "which
+  crate replaces it" decision, and the unit that uses them was not ordered after the unit that
+  holds them (#803, #804 by @AyhamJo7).
+- Python: `pathlib.Path` (and `PurePath`, `os.PathLike`) is a bridged type. A `Path` parameter is
+  `std::path::PathBuf` in `port.rs`, `record` calls the original with real path objects, and a
+  returned path is recorded by its text. Before, the parameter was `serde_json::Value` and every
+  recorded case raised `AttributeError` on the dict, list or string it was given, and every
+  returned path was recorded as the same `{"$repr": "PosixPath"}` (#807, #808 by @AyhamJo7).
+- `record` on Python no longer leaves out the argument of a required parameter typed `T | None`.
+  `def pick(text: str, fallback: str | None)` was called without `fallback` whenever the case's
+  value was `None`, so each of those cases recorded `TypeError: pick() missing 1 required
+  positional argument` and the call callers really make, `pick(text, None)`, was never recorded.
+  A parameter without a default now always gets its argument; trailing `None`s are still left out
+  for parameters that have a default (#809, #810 by @AyhamJo7).
+- `app record` and `app replay` pair a written file by its name with the normalizers applied,
+  so an app that names its output by a time or an id can be replayed. Such a case used to be
+  reported unstable when recorded and then failed every replay, the original's included,
+  with `file <name> (not written)`. `app lift` leaves such a case out of the generated
+  `cargo test`, which compares written files by exact name, and says so in its checklist
+  (#819, #820 by @AyhamJo7).
+- `bridge` on a Python function with an optional list parameter (`paths: Sequence[str] = ()`)
+  writes a PyO3 crate that compiles. The binding was a plain `Bound` with a `=None` default,
+  which PyO3 rejects (`E0308: expected Bound<'_, PyAny>, found Option<_>`); it is `Option<Bound>`
+  now, as for other optional objects (#821, #822 by @AyhamJo7).
+- A port may import `serde_json::Value` or `std::collections::HashMap` and use the short name
+  in its signatures. `refresh` (and every command that regenerates bindings) repeated the
+  short name in `src/lib.rs`, which has none of the port's `use` lines, so the crate stopped
+  compiling (`E0425: cannot find type Value in this scope`). Signatures are now read with the
+  full path, unless the port defines a type of that name itself (#823, #824 by @AyhamJo7).
+- A PyO3 binding takes a dataclass (or any instance that keeps its fields in `__dict__`) where
+  the port declares `serde_json::Value`: it arrives as `{"$object": name, "attrs": {...}}`, the
+  shape `record` writes. The binding used to raise `TypeError: unsupported argument type`, which
+  `diff` did not show, because its driver passes the recorded dict whenever the original module
+  is not loaded (#825, #826 by @AyhamJo7).
+- `bridge` on a Python function with a parameter named like a Rust keyword (`type`, `ref`)
+  writes a PyO3 crate that compiles. The `#[pyo3(signature = ...)]` line named the parameter
+  without its `r#`, which is not Rust (`expected identifier, found keyword`); it keeps the raw
+  identifier now, and Python still calls the parameter by its own name (#827, #828 by @AyhamJo7).
+- `bridge` reads a TypeScript union that holds an arrow, such as `(() => void) | null`, as
+  `Option<serde_json::Value>`, where it gave a bare `serde_json::Value`: the `>` of `=>` closed a
+  bracket, so the `|` after it was never split (the same for `Map<string, () => number> |
+  undefined`) (#776, #815 by @Layfate).
+
+## 5.0.2 (2026-11-28)
+
+- `profile` on Java keeps the samples of every JVM the workload starts. Each one now writes its own
+  recording (`profile-<pid>.jfr`) and `profile` reads them all, where they used to share one
+  `profile.jfr` and the last JVM to exit replaced the others, so work done in a child JVM (a Gradle
+  test worker, say) was lost (#743).
+- `bridge --end-state replace|bindings|scaffold` records what the unit's bindings are for once the
+  port is done: `replace` (the original is deleted after cut-over), `bindings` (callers keep
+  importing it, so the bindings are public API) or `scaffold` (the bindings are deleted at
+  cut-over). It is kept as `end_state` in `rust-anything.json` (the MCP `bridge` tool takes it
+  too), and crates bridged before it keep working without one.
+- The skill reads a short guide for the unit's language before porting (`languages/` next to
+  `SKILL.md`, one file per language): how errors, null, numbers, strings, collections and classes
+  map to Rust, and the traps that made recorded cases differ in this repository. `setup` installs
+  them with the skill, the plugins ship them, and the MCP `port_unit` prompt takes a `language`
+  argument that adds the file. The skill now asks the end state before `bridge`, and says a port
+  keeps behavior, bugs included: a fix lands in its own change after `gate` passes.
+- `evals/` measures what the skill and tool add over an agent without them, with
+  `claude plugin eval` and a no-plugin baseline: a TypeScript, a Python and a Go module whose
+  callers must keep working while the functions run in Rust. `evals/score.py` checks the callers
+  are unchanged, replays held-out inputs the agent never saw, and proves each call enters Rust.
+  No results are published until a full run on stated hardware (`docs/evals.md`).
+- The MCP server serves the workflow skill over MCP's skills extension
+  (`io.modelcontextprotocol/skills`, SEP-2640): `skills/list`, `skills/get` and `resources/read`
+  at `skill://rust-anything/`, with each file's SHA-256 digest and size. A client that supports the
+  extension gets the skill from `rust-anything mcp` alone, without a plugin.
+- `gate` no longer panics on a Go unit whose source file got shorter after `bridge` (the manifest's
+  line pointed past the end of the file, as when the package is rewritten to call the Rust
+  binding).
+- The README says how the tool decides a port is done, what reports and what migrates, how long a
+  run takes, how to plan with no model and port with a strong one, and which agents it supports,
+  plus a line about consulting for Rust migrations.
+- `docs/install.md` lists every way to give an agent the skill: `setup`, the Claude Code and Codex
+  plugins, `npx skills add erkamyaman/rust-anything`, a copy by hand (with each agent's skills
+  folder), and the MCP server by hand.
+- `report` writes what a reviewer needs into `REPORT.md`: the end state, every `known-diffs.jsonl`
+  entry with its reason ("Intended differences"), and the exports kept in the original language
+  with theirs.
+- `gate`'s behavior line counts the `known-diffs.jsonl` entries added since the last passing gate,
+  so a behavior change that lands in the same change as the port is visible.
+
+- `analyze` also flags Python bitwise augmented assignments (`&=`, `|=`, `^=`, `>>=`) as
+  `Number semantics`, alongside `&`, `|`, `^` and `>>` (and as `//=`, `%=`, `**=` and `<<=`
+  already are for division and integer semantics) (#768 by @brixtonpham).
+- `analyze` unit notes say "1 parse error", "1 npm dependency not in the crate table: check it by
+  hand" and "1 import uses aliases or virtual modules and was not followed" when the count is one,
+  instead of the plural (#767 by @brixtonpham).
+- `record`, `diff` and `bench` on a Java unit use the `CLASSPATH` variable for classes from outside
+  the source tree (a Gradle or Maven module's libraries). `javac` already read it, but the driver
+  ran with its own `-cp`, so every case recorded `NoClassDefFoundError` instead of a result. When
+  `javac` fails on missing packages or symbols, the error now says to set `CLASSPATH`
+  (#744, #765 by @Layfate).
+- `record` on Windows reports how much of a TS/JS original the cases ran, as it does elsewhere.
+  V8 names files `file:///C:/...` and the unit's files were compared as `\\?\C:\...`, so no file
+  matched and the coverage line was missing (#763 by @Layfate).
+- The repository checks text files out with `\n` line endings on every OS (`.gitattributes`).
+  Git for Windows turns on `core.autocrlf` by default, which gave `docs/tools.md` and
+  `skills/rust-anything/SKILL.md` `\r\n` endings, so `tests/tools.rs` and `tests/skill.rs` failed
+  on a fresh Windows clone (#761 by @Layfate).
+- `map` names a crate folder whose `rust-anything.json` does not parse with `/` between folders
+  on Windows too (`rust/util-rs`), as it names every readable port, instead of `rust\util-rs`
+  (#760 by @Layfate).
+- `profile` on a Java workload keeps JFR's "Started recording" banner off stdout
+  (`-Xlog:jfr+startup=error`). Every JVM the workload starts inherits the JFR options, so a build
+  tool that runs `java` to read a JDK's version, as Gradle does for its toolchains, failed on the
+  banner with `Unable to determine version for JDK` before the build began
+  (#742, #759 by @Layfate).
+- `profile` on a Java workload reads all of `jfr print`'s output. It kept only the last MiB, so a
+  recording of more than a second or two failed with `jfr output: expected value` (#759).
+- `go` says "captured 1 real call" / "N real calls", "recorded N cases (N threw in the original)",
+  and "gate: 1 check fails" / "N checks fail" instead of "(s)" and "throw"
+  (#732, #757 by @Papito084).
+- `go` retry prompt says "1 distinct difference" for one difference and "N distinct differences"
+  for more, instead of "N distinct difference(s)", and "1 case" instead of "1 case(s)"
+  (#731, #756 by @Papito084).
+- `record --from-tests` says "Captured 1 call from the tests" for one call and
+  "Captured N calls from the tests" for more, instead of "Captured N call(s)"
+  (#733, #755 by @Papito084).
+- `record` says "Left out 1 input the original ran too long on" for one timed-out
+  input and "Left out N inputs ..." for more, instead of "Left out N input(s)"
+  (#734, #754 by @Papito084).
+- `fuzz --keep` says "Kept 1 case in ..." for one kept case and "Kept N cases in ..."
+  for more, instead of "Kept N case(s)" (#735, #753 by @Papito084).
+- `enable --only` says "unknown export in ..." for one unknown name and "unknown exports in ..."
+  for more, instead of "unknown export(s)", and "requested function does not match" for one
+  failing function and "requested functions do not match" for more (#736, #752 by @Papito084).
+- `app record --no-fresh` keeps the `files/` snapshot when a case that stays reads it through a
+  folder above it (`fs.base = "."`), not only through one inside it (#739, #749 by @XiaoBinGan).
+- `analyze`'s empty-plan warnings say "1 TypeScript/JavaScript file under ... is excluded" and
+  "only 1 compiled or packaged file" for one file, instead of "1 ... files ... are"
+  (#738, #746 by @brixtonpham).
+- `npx rust-anything@latest setup` now leaves agents that keep working: a copy run from npx's
+  cache sets each agent to start `npx -y rust-anything@<version> mcp` (`cmd /c npx ...` on
+  Windows) instead of the cached binary, which npm may delete. `doctor` reads that entry as
+  current.
+- A GitHub Action runs `rust-anything gate` in CI on every push:
+  `uses: erkamyaman/rust-anything@main` with `crates:` listing the crate folders. It installs
+  rust-anything from npm and fails the job when any crate fails the gate.
 - `analyze` also counts `Number.parseInt` and `Number.parseFloat` calls as `Number semantics`,
   alongside global `parseInt` and `parseFloat` (#730 by @brixtonpham).
 - `--db-dump` output is recorded with `\n` line endings: on Windows, Python's `print` and `sqlite3`

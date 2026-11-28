@@ -114,6 +114,15 @@ of your machine, and it falls back to the original when the module does not load
 unit's switch to `original` for the original's side, so an enabled unit is still measured
 against the original. Other languages switch through the shadow module.
 
+Every switch is logged. `enable`, `disable`, `app wire`, `app lift` and `go` (when it switches a
+unit on) append a line to `rust/audit.jsonl`, and so does every `gate`, passed or failed: the time
+in UTC, the command, the unit and crate, the functions switched, gate's check and case counts, the
+rust-anything version and the repository's commit. An `enable --force` is marked `"forced": true`
+(FORCED in `rust-anything log`), with the last diff it skipped past. The file is only appended to,
+holds no user name, email or absolute path, and is meant to be committed with the port.
+`rust-anything log <repo>` prints it (`--json` for the entries), and `map` shows each port's
+last switch.
+
 ## One build cache
 
 Ports and bridges build into one cargo target folder: `CARGO_TARGET_DIR` when it is set, else
@@ -200,7 +209,7 @@ bad it usually is and gives one example. The severities are the ones `analyze` s
 | Reflection and prototypes | medium | TS/JS `Proxy`, `Reflect`, `Symbol`; Python `globals`/`vars`; Ruby `send`, `is_a?`; PHP variable variables; Java `java.lang.reflect`, `getClass()`; Kotlin `::class`; C# `System.Reflection`; Go `reflect`; C function-like macros |
 | Callback-shaped APIs | medium | TS/JS, Ruby, PHP, Java, Kotlin, C#, Go, PowerShell script blocks: function-typed parameters make a chatty bridge |
 | Exceptions | low | all ten: `throw`, `raise`, `try`, Go `panic`/`recover`/`defer`, C `setjmp`/`longjmp`/`abort`/`exit`/`signal`, PowerShell `trap`/`Write-Error` |
-| Number semantics | low | TS/JS `number`, bitwise operators, `parseInt`; Python bitwise operators; PHP `/`; C# `decimal` |
+| Number semantics | low | TS/JS `number`, bitwise operators, `Math.round`, `toFixed`, `parseInt`/`parseFloat` (and `Number.parseInt`/`Number.parseFloat`); Python bitwise operators; PHP `/`; C# `decimal` |
 | JSON round-trips | low | TS/JS `JSON`, Ruby, PHP, Go `encoding/json`, PowerShell `ConvertTo-Json`: key order, `undefined`, `NaN` |
 | Integer width and overflow | medium | Python, Ruby and PHP `**` and `<<`; Java, Kotlin, C# shifts, `*` and hash codes; Go and C shifts and conversions: wrap vs panic |
 | Division and modulo | medium | Python, Ruby, PHP, Java, Kotlin, C#, Go, C: `/` and `%` on negatives, Python `//` |

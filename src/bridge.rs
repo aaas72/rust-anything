@@ -66,6 +66,57 @@ impl Allocator {
     }
 }
 
+/// What a unit's bindings are for once the port is done (`bridge --end-state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum EndState {
+    /// The Rust replaces the original, which is deleted after cut-over.
+    Replace,
+    /// Callers keep importing the unit through the bindings for good: they are public API.
+    Bindings,
+    /// The bindings are temporary and are deleted at cut-over.
+    Scaffold,
+}
+
+impl EndState {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Replace => "replace",
+            Self::Bindings => "bindings",
+            Self::Scaffold => "scaffold",
+        }
+    }
+
+    /// What is left to do once the port matches, for people reading a report.
+    pub fn after_cut_over(self) -> &'static str {
+        match self {
+            Self::Replace => "delete the original once callers use the Rust",
+            Self::Bindings => "the bindings stay as public API: version and document them",
+            Self::Scaffold => "delete the bindings at cut-over",
+        }
+    }
+}
+
+/// Records the unit's end state in its manifest.
+pub fn set_end_state(crate_dir: &Path, end_state: EndState) -> Result<()> {
+    let mut manifest = Manifest::load(crate_dir)?;
+    manifest.end_state = Some(end_state);
+    manifest.save(crate_dir)
+}
+
+/// How a crate folder inside `root` names the repository: `../..` for `<root>/rust/x-rs`.
+/// `None` when the crate is outside it, where only an absolute path says where the repository
+/// is (and ties the manifest to one machine).
+fn relative_root(crate_dir: &Path, root: &Path) -> Option<PathBuf> {
+    let inside = crate_dir.strip_prefix(root).ok()?;
+    let depth = inside.components().count();
+    Some(if depth == 0 {
+        PathBuf::from(".")
+    } else {
+        PathBuf::from(vec![".."; depth].join("/"))
+    })
+}
+
 /// What `bridge` generated; every later step starts from it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
@@ -103,6 +154,9 @@ pub struct Manifest {
     /// Objects match regardless of key order (`record --ignore-key-order`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ignore_key_order: bool,
+    /// What the bindings are for once the port is done (`bridge --end-state`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_state: Option<EndState>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -230,6 +284,53 @@ pub fn js_only_reason(f: &ExportedFn, local_types: &[LocalType]) -> Option<Strin
     None
 }
 
+/// For each of a unit's functions, why it reaches state the original owns: it takes or returns an
+/// object of a class, or calls a function of the unit that does, directly or through others
+/// ("calls `instance`, which uses the class `Config`"). A port in Rust has no such object to call
+/// it with, so a caller stays with it. A function kept for its signature alone (overloaded, takes
+/// a callback) can be ported along with its caller and keeps no one.
+pub fn state_through_calls(fns: &[ExportedFn]) -> Vec<Option<String>> {
+    let mut state: Vec<Option<String>> = fns
+        .iter()
+        .map(|f| f.blocker.clone().filter(|b| crate::lang::is_uses_class(b)))
+        .collect();
+    loop {
+        let before = state.clone();
+        for (i, f) in fns.iter().enumerate() {
+            if state[i].is_some() {
+                continue;
+            }
+            state[i] = f.calls.iter().find_map(|call| {
+                fns.iter()
+                    .zip(&before)
+                    .enumerate()
+                    .find_map(|(j, (g, why))| {
+                        let why = why.as_deref()?;
+                        (j != i && is_call_to(call, g))
+                            .then(|| format!("calls `{}`, which {why}", g.name))
+                    })
+            });
+        }
+        if state == before {
+            return state;
+        }
+    }
+}
+
+/// Whether `call`, as a plugin names it in [`ExportedFn::calls`], is a call to `f`: the bare
+/// name, or `Owner.name` matching the end of the qualified name in the prototype.
+fn is_call_to(call: &str, f: &ExportedFn) -> bool {
+    if !call.contains('.') {
+        return call == f.name;
+    }
+    let qualified = f
+        .prototype
+        .as_deref()
+        .and_then(|p| p.split('(').next())
+        .unwrap_or(&f.name);
+    qualified == call || qualified.ends_with(&format!(".{call}"))
+}
+
 impl Manifest {
     pub fn load(crate_dir: &Path) -> Result<Self> {
         let path = crate_dir.join(MANIFEST);
@@ -306,6 +407,8 @@ pub enum RType {
     Bool,
     /// A byte buffer (`bytes` in the type dialect): `Vec<u8>` in the port.
     Bytes,
+    /// A `pathlib` path (`pypath` in the type dialect): `std::path::PathBuf` in the port.
+    Path,
     Unit,
     Vec(Box<RType>),
     Opt(Box<RType>),
@@ -369,6 +472,7 @@ impl RType {
             "int" => Self::Int,
             "boolean" => Self::Bool,
             "pybytes" => Self::Bytes,
+            "pypath" => Self::Path,
             "void" | "undefined" => Self::Unit,
             _ if is_string_literal(ts) => Self::Str,
             _ => Self::Json,
@@ -386,6 +490,7 @@ impl RType {
             Self::Int => "i64".into(),
             Self::Bool => "bool".into(),
             Self::Bytes => "Vec<u8>".into(),
+            Self::Path => "std::path::PathBuf".into(),
             Self::Unit => "()".into(),
             Self::Vec(t) => format!("Vec<{}>", t.rust()),
             Self::Opt(t) => format!("Option<{}>", t.rust()),
@@ -426,13 +531,17 @@ fn balanced(ts: &str) -> bool {
     depth == 0
 }
 
-/// Splits on `sep` outside brackets.
+/// Splits on `sep` outside brackets. The `>` of an arrow (`=>`) closes nothing.
 fn split_top(ts: &str, sep: char) -> Vec<&str> {
     let mut out = Vec::new();
     let mut depth = 0i32;
     let mut start = 0;
+    let mut prev = None;
     for (i, c) in ts.char_indices() {
+        let arrow = c == '>' && prev == Some('=');
+        prev = Some(c);
         match c {
+            '>' if arrow => {}
             '<' | '(' | '[' | '{' => depth += 1,
             '>' | ')' | ']' | '}' => depth -= 1,
             c if c == sep && depth == 0 => {
@@ -854,7 +963,7 @@ fn parse_batches(specs: &[String]) -> Result<Vec<crate::codegen_batch::Batch>> {
 fn ensure_batch_support(lang: crate::lang::Lang, kind: Kind) -> Result<()> {
     use crate::lang::Lang;
     let unsupported = match lang {
-        Lang::C | Lang::Php | Lang::Csharp | Lang::Powershell => Some(lang.name()),
+        Lang::C | Lang::Php | Lang::Csharp | Lang::Powershell | Lang::Swift => Some(lang.name()),
         _ if kind == Kind::CAbi => Some(Lang::C.name()),
         _ => None,
     };
@@ -1261,7 +1370,8 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
         | Bridge::Jni
         | Bridge::PhpFfi
         | Bridge::DotnetFfi
-        | Bridge::PwshFfi => Kind::Ffi,
+        | Bridge::PwshFfi
+        | Bridge::SwiftFfi => Kind::Ffi,
         _ => Kind::Napi,
     });
     if !opts.batch.is_empty() {
@@ -1281,6 +1391,7 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
     if lang == crate::lang::Lang::Csharp {
         crate::lang::csharp::use_shapes(&root);
     }
+    let mut foreign = Vec::new();
     for file in &unit.files {
         if file.ends_with(".vue") || file.ends_with(".svelte") || file.ends_with(".astro") {
             continue;
@@ -1289,6 +1400,7 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
             std::fs::read_to_string(root.join(file)).with_context(|| format!("reading {file}"))?;
         if lang != crate::lang::Lang::Ts {
             let (functions, foreign_classes) = crate::lang::exports(lang, file, &text);
+            foreign.extend(functions.iter().cloned());
             for f in functions {
                 // The overloads of one name (Java, Kotlin, C#) stay in the original together: one
                 // name in one file, not two exports that would replace each other, whether they
@@ -1359,6 +1471,21 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
                 }),
                 None => exports.push(f),
             }
+        }
+    }
+    for (f, reason) in foreign.iter().zip(state_through_calls(&foreign)) {
+        let Some(reason) = reason else { continue };
+        if let Some(i) = exports
+            .iter()
+            .position(|e| e.name == f.name && e.file == f.file && e.line == f.line)
+        {
+            let f = exports.remove(i);
+            js_only.push(JsOnly {
+                name: f.name,
+                file: f.file,
+                line: f.line,
+                reason,
+            });
         }
     }
     let mut defined: Vec<(&str, String)> = exports
@@ -1455,6 +1582,7 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
         allocator: opts.allocator,
         float_tolerance: None,
         ignore_key_order: false,
+        end_state: None,
     };
     if kind == Kind::CAbi {
         return bridge_c(&manifest, &crate_dir, &js_only);
@@ -1468,6 +1596,16 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
         utf16,
         js: needs_js(&fns),
     };
+    // A crate inside its repository names the root relatively, so the committed manifest is
+    // the same in every clone and holds no path of this machine.
+    let mut on_disk = manifest.clone();
+    let absolute_dir = std::path::absolute(&crate_dir).unwrap_or_else(|_| crate_dir.clone());
+    if let Some(relative) = relative_root(
+        &absolute_dir.canonical().unwrap_or(absolute_dir),
+        &root.canonical().unwrap_or_else(|_| root.clone()),
+    ) {
+        on_disk.root = relative;
+    }
     let mut files: Vec<(String, String)> = vec![
         (
             "Cargo.toml".into(),
@@ -1483,7 +1621,7 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
         ("README.md".into(), readme(&manifest)),
         (
             MANIFEST.into(),
-            serde_json::to_string_pretty(&manifest)? + "\n",
+            serde_json::to_string_pretty(&on_disk)? + "\n",
         ),
     ];
     match kind {
@@ -1667,6 +1805,13 @@ fn ffi_bindings(m: &Manifest, api: &codegen::PortApi) -> Result<Vec<(String, Str
                 crate::codegen_powershell::wrapper(m),
             ));
         }
+        crate::lang::Lang::Swift => {
+            files.push((
+                crate::codegen_swift::wrapper_path(m),
+                crate::codegen_swift::wrapper(m),
+            ));
+            files.extend(crate::codegen_swift::module_files(m));
+        }
         crate::lang::Lang::Java | crate::lang::Lang::Kotlin => {
             files.extend(crate::codegen_java::wrappers(m, api));
             files.extend(
@@ -1715,7 +1860,7 @@ fn bridge_ffi(manifest: &Manifest, crate_dir: &Path, kept: &[JsOnly]) -> Result<
         ("src/port.rs".into(), port),
         (
             ".gitignore".into(),
-            "target/\n.rust-anything/\nruby/*.so\nruby/*.bundle\nphp/*.so\nphp/*.dylib\nphp/*.dll\ncs/*.so\ncs/*.dylib\ncs/*.dll\nps/*.so\nps/*.dylib\nps/*.dll\n".into(),
+            "target/\n.rust-anything/\nruby/*.so\nruby/*.bundle\nphp/*.so\nphp/*.dylib\nphp/*.dll\ncs/*.so\ncs/*.dylib\ncs/*.dll\nps/*.so\nps/*.dylib\nps/*.dll\nswift/*.so\nswift/*.dylib\nswift/*.dll\n".into(),
         ),
         ("README.md".into(), readme(manifest)),
         (
@@ -1811,7 +1956,7 @@ fn readme(m: &Manifest) -> String {
         Kind::Ffi => "shared library",
     };
     let shadow = match m.language {
-        Lang::Php | Lang::Csharp | Lang::Powershell => String::new(),
+        Lang::Php | Lang::Csharp | Lang::Powershell | Lang::Swift => String::new(),
         _ => "rust-anything shadow .   # run both in the app, log mismatches\n".into(),
     };
     let switch = match m.language {
@@ -1830,6 +1975,13 @@ fn readme(m: &Manifest) -> String {
             "\nC# has no shadow module: once `diff` passes, compile `{}` into the project and call \
              the `<namespace>.Rust` classes, with the built library next to the app.\n",
             crate::codegen_csharp::wrapper_path(m)
+        ),
+        Lang::Swift => format!(
+            "\nSwift has no shadow module: once `diff` passes, compile `{}` into the target in place \
+             of the original file, with `swift/` on the import path (`-I swift`) and the built \
+             library on the link path (`-L swift`). A Rust panic stops the program, as a Swift \
+             trap does.\n",
+            crate::codegen_swift::wrapper_path(m)
         ),
         _ => String::new(),
     };
@@ -1931,6 +2083,44 @@ mod tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn manifest_json(extra: &str) -> String {
+        format!(
+            r#"{{"schema":"{SCHEMA}","root":".","unit":"u","kind":"napi","crate_name":"u-rs","exports":[]{extra}}}"#
+        )
+    }
+
+    #[test]
+    fn a_manifest_written_before_end_states_has_none() {
+        let dir = std::env::temp_dir().join(format!("ra-end-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(MANIFEST), manifest_json("")).unwrap();
+        let m = Manifest::load(&dir).unwrap();
+        assert_eq!(m.end_state, None);
+        m.save(&dir).unwrap();
+        let saved = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
+        assert!(!saved.contains("end_state"), "{saved}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn set_end_state_keeps_the_rest_of_the_manifest() {
+        let dir = std::env::temp_dir().join(format!("ra-end-set-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST),
+            manifest_json(r#","float_tolerance":0.001"#),
+        )
+        .unwrap();
+        set_end_state(&dir, EndState::Scaffold).unwrap();
+        let saved = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
+        assert!(saved.contains(r#""end_state": "scaffold""#), "{saved}");
+        assert!(saved.contains(r#""root": ".""#), "{saved}");
+        let m = Manifest::load(&dir).unwrap();
+        assert_eq!(m.end_state, Some(EndState::Scaffold));
+        assert_eq!(m.float_tolerance, Some(0.001));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn kind_labels_match_documentation() {
@@ -2106,6 +2296,25 @@ mod tests {
     }
 
     #[test]
+    fn a_crate_inside_its_repository_names_the_root_relatively() {
+        let root = Path::new("/work/repo");
+        let relative = |crate_dir: &str| relative_root(Path::new(crate_dir), root);
+        assert_eq!(
+            relative("/work/repo/rust/x-rs"),
+            Some(PathBuf::from("../.."))
+        );
+        assert_eq!(relative("/work/repo/x-rs"), Some(PathBuf::from("..")));
+        assert_eq!(
+            relative("/work/repo/a/b/c-rs"),
+            Some(PathBuf::from("../../.."))
+        );
+        // At the root itself, and outside it, there is nothing portable to write.
+        assert_eq!(relative("/work/repo"), Some(PathBuf::from(".")));
+        assert_eq!(relative("/elsewhere/x-rs"), None);
+        assert_eq!(relative("/work/repo-two/x-rs"), None);
+    }
+
+    #[test]
     fn a_relative_root_is_resolved_from_the_crate_and_kept_relative() {
         let base = std::env::temp_dir().join(format!("rust-anything-root-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2160,6 +2369,56 @@ mod tests {
             "Option<String>"
         );
         assert_eq!(RType::from_ts("(a) | (b)").rust(), "serde_json::Value");
+    }
+
+    #[test]
+    fn balanced_wants_parentheses_closed_in_order() {
+        assert!(balanced(""));
+        assert!(balanced("string | null"));
+        assert!(balanced("(a) | (b)"));
+        assert!(balanced("(() => void)"));
+        assert!(!balanced("(a))("));
+        assert!(!balanced("(a"));
+    }
+
+    #[test]
+    fn split_top_splits_outside_brackets_only() {
+        assert_eq!(split_top("string | null", '|'), ["string", "null"]);
+        assert_eq!(
+            split_top("Map<string, number> | null", '|'),
+            ["Map<string, number>", "null"]
+        );
+        assert_eq!(
+            split_top("Map<string, number>, [a, b], {c: d}", ','),
+            ["Map<string, number>", "[a, b]", "{c: d}"]
+        );
+        assert_eq!(split_top(" | a || ", '|'), ["a"]);
+    }
+
+    #[test]
+    fn split_top_does_not_close_a_bracket_at_an_arrow() {
+        assert_eq!(
+            split_top("(() => void) | null", '|'),
+            ["(() => void)", "null"]
+        );
+        assert_eq!(
+            split_top("Map<string, () => number> | undefined", '|'),
+            ["Map<string, () => number>", "undefined"]
+        );
+        assert_eq!(
+            RType::from_ts("(() => void) | null").rust(),
+            "Option<serde_json::Value>"
+        );
+    }
+
+    #[test]
+    fn rust_ident_escapes_keywords() {
+        for word in ["self", "Self", "super", "crate", "_"] {
+            assert_eq!(rust_ident(word), format!("{word}_"));
+        }
+        assert_eq!(rust_ident("type"), "r#type");
+        assert_eq!(rust_ident("async"), "r#async");
+        assert_eq!(rust_ident("name"), "name");
     }
 
     #[test]

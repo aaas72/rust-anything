@@ -83,18 +83,55 @@ fn compile(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<PathBuf> {
                 .map(|f| m.root.join(&f.path)),
         );
     }
+    let mut javac = Command::new("javac");
+    javac.args(["-encoding", "UTF-8", "-nowarn"]);
+    let user = user_classpath();
+    if !user.is_empty() {
+        javac.arg("-cp").arg(std::env::join_paths(user)?);
+    }
     run(
-        Command::new("javac")
-            .args(["-encoding", "UTF-8", "-nowarn", "-d"])
-            .arg(&classes)
-            .args(&sources),
+        javac.arg("-d").arg(&classes).args(&sources),
         if rust {
             "javac (driver and wrapper classes)"
         } else {
             "javac (driver and original sources)"
         },
-    )?;
+    )
+    .map_err(|e| {
+        let text = format!("{e:#}");
+        if missing_classes(&text) {
+            anyhow::anyhow!(
+                "{text}\n\nThe sources use classes from outside their tree (a library or another \
+                 module). Set CLASSPATH to the jars and class folders the project builds against \
+                 and run again: javac and the driver both read it."
+            )
+        } else {
+            e
+        }
+    })?;
     Ok(classes)
+}
+
+/// Whether javac failed on types it could not find, as a Gradle or Maven module compiled
+/// without its dependencies does.
+fn missing_classes(javac: &str) -> bool {
+    javac.lines().any(|l| {
+        l.contains(": error: cannot find symbol")
+            || (l.contains(": error: package ") && l.ends_with(" does not exist"))
+    })
+}
+
+/// The CLASSPATH variable's entries, which `-cp` would otherwise replace. Made absolute, since
+/// javac and java run in a scratch folder; a `lib/*` entry keeps its `*`.
+fn user_classpath() -> Vec<PathBuf> {
+    std::env::var_os("CLASSPATH")
+        .map(|v| {
+            std::env::split_paths(&v)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| std::path::absolute(&p).unwrap_or(p))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn driver(
@@ -133,12 +170,12 @@ fn driver_command(
     rust: bool,
 ) -> Result<Command> {
     let classes = compile(crate_dir, m, rust)?;
-    let classpath = if rust {
-        let original_classes = compile(crate_dir, m, false)?;
-        std::env::join_paths([&classes, &original_classes])?
-    } else {
-        classes.into_os_string()
-    };
+    let mut classpath = vec![classes];
+    if rust {
+        classpath.push(compile(crate_dir, m, false)?);
+    }
+    classpath.extend(user_classpath());
+    let classpath = std::env::join_paths(classpath)?;
     let work = crate_dir.join(WORK_DIR);
     let targets = work.join("targets.json");
     std::fs::write(&targets, crate::codegen_java::targets(m).to_string())?;
@@ -163,7 +200,12 @@ fn driver_command(
     Ok(cmd)
 }
 
-pub fn record(crate_dir: &Path, m: &Manifest, cases: &[Value]) -> Result<PathBuf> {
+pub fn record(
+    crate_dir: &Path,
+    m: &Manifest,
+    cases: &[Value],
+    sandbox: Option<&Path>,
+) -> Result<PathBuf> {
     std::fs::create_dir_all(crate_dir.join(WORK_DIR))?;
     let out = crate_dir.join(CASES);
     crate::harness::record_cases(
@@ -171,6 +213,7 @@ pub fn record(crate_dir: &Path, m: &Manifest, cases: &[Value]) -> Result<PathBuf
         &crate_dir.join(WORK_DIR),
         &out,
         "java driver (record)",
+        sandbox,
         |inputs, part| driver_command(crate_dir, m, "record", inputs, part, 0, false),
     )?;
     Ok(out)
@@ -208,4 +251,46 @@ pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow
         timings.push(serde_json::from_str(&std::fs::read_to_string(&out)?)?);
     }
     Ok(crate::harness::bench_rows(m, &timings[0], &timings[1]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_classes_spots_the_two_javac_errors_a_classpath_fixes() {
+        assert!(missing_classes(
+            "src/Text.java:3: error: cannot find symbol\n  symbol: class StringUtils\n1 error"
+        ));
+        assert!(missing_classes(
+            "src/Text.java:1: error: package org.apache.commons.lang3 does not exist\nimport org.apache.commons.lang3.StringUtils;"
+        ));
+        assert!(!missing_classes(
+            "src/Text.java:5: error: incompatible types: int cannot be converted to String\n1 error"
+        ));
+        assert!(!missing_classes(""));
+    }
+
+    #[test]
+    fn java_files_finds_nested_java_files_without_git() {
+        let dir = std::env::temp_dir().join(format!("ra-java-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("com").join("example")).unwrap();
+        std::fs::write(dir.join("Text.java"), "class Text {}").unwrap();
+        std::fs::write(dir.join("com/example/Util.java"), "class Util {}").unwrap();
+        std::fs::write(dir.join("com/example/Other.kt"), "object Other").unwrap();
+        let mut found: Vec<PathBuf> = java_files(&dir)
+            .into_iter()
+            .map(|p| p.strip_prefix(&dir).unwrap().to_path_buf())
+            .collect();
+        found.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            found,
+            [
+                Path::new("Text.java").to_path_buf(),
+                Path::new("com").join("example").join("Util.java"),
+            ]
+        );
+    }
 }

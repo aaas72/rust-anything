@@ -117,7 +117,7 @@
       {
         "v": "32",
         "unit": "x",
-        "k": "문자열 50,000개에서 Fuse.js 쿼리당 검색 속도, Apple M4"
+        "k": "문자열 50,000개에서 Fuse.js 쿼리당 검색 속도, Apple M4, 10코어"
       },
       {
         "v": "3.5",
@@ -136,7 +136,7 @@
       }
     ],
     "installTitle": "설치",
-    "installDesc": "CLI를 설치한 다음 MCP 서버와 워크플로 스킬을 Claude Code, Codex, Cursor, Gemini CLI에 등록하세요.",
+    "installDesc": "CLI를 설치한 다음 MCP 서버와 워크플로 스킬을 Claude Code, Codex, Cursor, Gemini CLI, OpenCode에 등록하세요.",
     "installNote": "macOS, Linux, Windows용 사전 빌드 바이너리는 각 [GitHub 릴리스]({releases})에 있습니다.",
     "agentPrompt": "rust-anything을 설치해 주세요: `cargo install rust-anything`을 실행한 다음 `rust-anything setup`을 실행하세요.",
     "agentRestart": "언제 다시 시작하면 되는지 알려 주세요.",
@@ -207,14 +207,14 @@
         "href": "/docs/real-world/fuse-js",
         "kind": "Fuse.js · 문자열 목록 검색",
         "big": "32x",
-        "text": "문자열 50,000개에서 쿼리당 더 빠릅니다(91.2 ms → 2.8 ms, Apple M4). 기록된 케이스 3,414/3,414개가 일치하며, 검색 360회에서 Fuse와 바이트 단위로 동일한 결과를 냅니다.",
+        "text": "문자열 50,000개에서 쿼리당 더 빠릅니다(91.2 ms → 2.8 ms, Apple M4, 10코어). 기록된 케이스 3,414/3,414개가 일치하며, 검색 360회에서 Fuse와 바이트 단위로 동일한 결과를 냅니다.",
         "rows": [
           {
-            "k": "문자열 10,000개",
+            "k": "문자열 10,000개, 모든 코어",
             "v": "27 to 30x"
           },
           {
-            "k": "문자열 1,000개",
+            "k": "문자열 1,000개, 모든 코어",
             "v": "18x"
           },
           {
@@ -236,11 +236,11 @@
             "slow": true
           },
           {
-            "k": "배치, parse x100,000",
+            "k": "배치, parse x100,000, 모든 코어",
             "v": "18x"
           },
           {
-            "k": "배치, format x100,000",
+            "k": "배치, format x100,000, 모든 코어",
             "v": "0.8x",
             "slow": true
           }

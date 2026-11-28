@@ -305,7 +305,10 @@ fn a_language_the_folder_lacks_is_an_error_not_an_empty_plan() {
     assert_eq!(frontend.unwrap().summary.ui_files, 1);
     let err = hidden.unwrap_err().to_string();
     assert!(err.contains("no Python source files"), "{err}");
-    assert!(err.contains("excluded by ignore rules"), "{err}");
+    assert!(
+        err.contains("1 Python file under") && err.contains("is excluded by ignore rules"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -526,7 +529,42 @@ fn ignore_rules_above_the_repository_are_skipped_and_hiding_everything_warns() {
     let report = analyze(&repo).unwrap();
     assert_eq!(report.summary.source_files, 0);
     assert_eq!(report.warnings.len(), 1);
-    assert!(report.warnings[0].contains("1 TypeScript/JavaScript files"));
+    assert!(
+        report.warnings[0].contains("1 TypeScript/JavaScript file under")
+            && report.warnings[0].contains("is excluded by ignore rules"),
+        "{}",
+        report.warnings[0]
+    );
+
+    std::fs::write(
+        repo.join("src/b.ts"),
+        "export function g(t: string): string { return t; }\n",
+    )
+    .unwrap();
+    let report = analyze(&repo).unwrap();
+    assert!(
+        report.warnings[0].contains("2 TypeScript/JavaScript files under")
+            && report.warnings[0].contains("are excluded by ignore rules"),
+        "{}",
+        report.warnings[0]
+    );
+
+    let compiled_dir = tmp.join("compiled");
+    std::fs::create_dir_all(&compiled_dir).unwrap();
+    std::fs::write(compiled_dir.join("app.pyc"), "x").unwrap();
+    let report = analyze(&compiled_dir).unwrap();
+    assert!(
+        report.warnings[0].contains("only 1 compiled or packaged file."),
+        "{}",
+        report.warnings[0]
+    );
+    std::fs::write(compiled_dir.join("lib.pyc"), "x").unwrap();
+    let report = analyze(&compiled_dir).unwrap();
+    assert!(
+        report.warnings[0].contains("only 2 compiled or packaged files."),
+        "{}",
+        report.warnings[0]
+    );
 
     std::fs::remove_dir_all(&tmp).unwrap();
 }
@@ -971,6 +1009,41 @@ fn a_python_library_imported_as_yaml_and_declared_as_pyyaml_is_one_dependency() 
 }
 
 #[test]
+fn python_scripts_importing_modules_from_their_own_folders_have_no_dependencies() {
+    let on_path = "import sys\nfrom pathlib import Path\n\nsys.path.insert(0, str(Path(__file__).resolve().parent))\n";
+    let root = scratch(
+        "script-folders",
+        &[
+            ("hooks/_kit.py", "def now() -> str:\n    return \"now\"\n"),
+            (
+                "hooks/stop_guard.py",
+                &format!(
+                    "{on_path}sys.path.insert(0, str(Path(__file__).resolve().parent.parent / \"bin\"))\nimport _kit\nimport gates\n\nif __name__ == \"__main__\":\n    print(_kit.now(), gates.status())\n"
+                ),
+            ),
+            ("bin/gates.py", "def status() -> str:\n    return \"ok\"\n"),
+            (
+                "bin/probe.py",
+                &format!(
+                    "{on_path}import gates\n\nif __name__ == \"__main__\":\n    print(gates.status())\n"
+                ),
+            ),
+        ],
+    );
+    let report = analyze(&root).unwrap();
+    let w = rust_anything::whole_app::whole_app(&root, &report);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(
+        w.dependencies.is_empty(),
+        "the app's own modules are not libraries: {:?}",
+        w.dependencies
+    );
+    let unit = |id: &str| report.units.iter().find(|u| u.id == id).unwrap();
+    assert!(unit("hooks/").external_deps.is_empty());
+    assert_eq!(unit("hooks/").internal_deps, ["bin/"]);
+}
+
+#[test]
 fn a_kotlin_import_and_its_gradle_coordinates_are_one_dependency() {
     let root = scratch(
         "room-join",
@@ -1211,6 +1284,7 @@ fn analyze_refuses_a_folder_that_does_not_exist_in_every_language() {
         Lang::Kotlin,
         Lang::Php,
         Lang::Csharp,
+        Lang::Swift,
     ] {
         let err = rust_anything::analyze::analyze_lang(missing, lang)
             .expect_err("a missing folder is not an empty project");
@@ -1259,5 +1333,35 @@ fn analyze_reports_an_unreadable_parent_instead_of_a_missing_folder() {
         err.to_string(),
         format!("no folder {}", root.display()),
         "permission denied is not a missing folder"
+    );
+}
+
+#[test]
+fn swift_packages_are_detected_with_their_targets_risks_and_packages() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/swift-package");
+    let report = analyze(&root).unwrap();
+    assert_eq!(report.language, rust_anything::lang::Lang::Swift);
+    assert_eq!(report.summary.test_files, 1);
+    let text = report
+        .units
+        .iter()
+        .find(|u| u.files.iter().any(|f| f == "Sources/TextKit/TextKit.swift"))
+        .unwrap_or_else(|| panic!("{:?}", report.units));
+    assert_eq!(text.bridge, Bridge::SwiftFfi);
+    assert_eq!((text.exports, text.bridgeable), (6, 5), "{text:?}");
+    let risks: Vec<Risk> = text.risks.iter().map(|r| r.risk).collect();
+    for risk in [
+        Risk::GraphemeStrings,
+        Risk::Exceptions,
+        Risk::UnorderedIteration,
+    ] {
+        assert!(risks.contains(&risk), "{risk:?} in {risks:?}");
+    }
+    let w = rust_anything::whole_app::whole_app(&root, &report);
+    let names: Vec<&str> = w.dependencies.iter().map(|d| d.name.as_str()).collect();
+    assert!(names.contains(&"swift-algorithms"), "{names:?}");
+    assert_eq!(
+        rust_anything::lang::swift::lookup("swift-algorithms").map(|m| m.crates),
+        Some("itertools")
     );
 }

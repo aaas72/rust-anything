@@ -605,6 +605,16 @@ fn target_items(repo: &Path, stage_app: &Path, target_dir: &Path) -> Vec<Item> {
         .collect()
 }
 
+/// Folders of the machine itself: a file there belongs to the host, so it cannot be embedded or
+/// shipped with the binary.
+const HOST_DIRS: [&str; 7] = [
+    "/proc/", "/sys/", "/dev/", "/etc/", "/usr/", "/var/", "/run/",
+];
+
+fn is_host_path(path: &str) -> bool {
+    HOST_DIRS.iter().any(|dir| path.starts_with(dir))
+}
+
 fn asset_items(repo: &Path, sources: &[PathBuf]) -> Vec<Item> {
     let reads =
         Regex::new(r#"(?:read_to_string|read|read_dir|read_to_end|File::open|open)\(\s*"([^"]+)""#)
@@ -620,7 +630,7 @@ fn asset_items(repo: &Path, sources: &[PathBuf]) -> Vec<Item> {
             for line in text.lines().filter(|l| l.contains("include_")) {
                 included += line;
             }
-            for c in reads.captures_iter(&text) {
+            for c in reads.captures_iter(&text).filter(|c| !is_host_path(&c[1])) {
                 items.push(Item::new(
                     "assets",
                     Mark::Warn,
@@ -654,7 +664,14 @@ fn asset_items(repo: &Path, sources: &[PathBuf]) -> Vec<Item> {
     items
 }
 
+/// Lifts the app and, when it did, appends the lift to the repository's audit log.
 pub fn lift(opts: &LiftOptions) -> Result<LiftOutcome> {
+    let outcome = lift_app_dir(opts)?;
+    crate::audit::lifted(opts.repo, &outcome);
+    Ok(outcome)
+}
+
+fn lift_app_dir(opts: &LiftOptions) -> Result<LiftOutcome> {
     let repo = opts
         .repo
         .canonical()
@@ -679,6 +696,13 @@ pub fn lift(opts: &LiftOptions) -> Result<LiftOutcome> {
         .as_ref()
         .map(|c| c.unordered.keys().collect())
         .unwrap_or_default();
+    // Cases trycmd cannot check: it compares written files by their exact paths.
+    let renamed = match &config {
+        Some(config) => app::cases_with_normalized_file_names(&repo, config)?,
+        None => Vec::new(),
+    };
+    let mut skipped: Vec<&String> = unordered.clone();
+    skipped.extend(renamed.iter().filter(|case| !unordered.contains(case)));
     let app_dir = repo.join(APP_DIR);
     let rust_dir = repo.join("rust");
     let mut blockers = Vec::new();
@@ -844,7 +868,7 @@ pub fn lift(opts: &LiftOptions) -> Result<LiftOutcome> {
         staged_deps.push((dir, staged));
     }
     let stage_app = stage_rust.join("app");
-    lift_app(&stage_app, &mut state, &case_bin, &unordered)?;
+    lift_app(&stage_app, &mut state, &case_bin, &skipped)?;
 
     let mut checklist = Vec::new();
     for (unit, dir, staged) in &staged_units {
@@ -865,7 +889,7 @@ pub fn lift(opts: &LiftOptions) -> Result<LiftOutcome> {
     }
     checklist.push(Item::new(
         "replay in CI",
-        if state.kind != AppKind::Cli || key_order || !unordered.is_empty() {
+        if state.kind != AppKind::Cli || key_order || !skipped.is_empty() {
             Mark::Warn
         } else {
             Mark::Pass
@@ -876,6 +900,8 @@ pub fn lift(opts: &LiftOptions) -> Result<LiftOutcome> {
             "trycmd runs command lines only: run `rust-anything app replay <repo> --build <the binary>` in CI for the HTTP cases"
         } else if !unordered.is_empty() {
             "rust/app/tests/app_cases.rs runs the cases with trycmd on `cargo test`, which compares line order exactly, so it skips the cases whose order the original's own runs disagreed on: also run `rust-anything app replay` in CI for them"
+        } else if !renamed.is_empty() {
+            "rust/app/tests/app_cases.rs runs the cases with trycmd on `cargo test`, which compares written files by their exact names, so it skips the cases that wrote a file named by a normalized value (a time, an id): also run `rust-anything app replay` in CI for them"
         } else if key_order {
             "rust/app/tests/app_cases.rs runs the cases with trycmd on `cargo test`, which compares JSON as text: also run `rust-anything app replay` in CI for the key-order normalizer"
         } else {
@@ -1008,6 +1034,28 @@ pub fn lift(opts: &LiftOptions) -> Result<LiftOutcome> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_read_of_a_system_path_is_not_an_asset() {
+        let base =
+            std::env::temp_dir().join(format!("rust-anything-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("main.rs"),
+            "fn main() {\n    let _ = std::fs::read_to_string(\"/proc/self/status\");\n    \
+             let _ = std::fs::read_to_string(\"/etc/hostname\");\n    \
+             let _ = std::fs::read_to_string(\"templates/page.html\");\n}\n",
+        )
+        .unwrap();
+        let items = asset_items(&base, &[src]);
+        let warned: Vec<&str> = items.iter().map(|i| i.detail.as_str()).collect();
+        // Only the file next to the app is an asset: the host's files are not shipped.
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(warned[0].contains("templates/page.html"), "{warned:?}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn stripped_lib_rs_lists_modules_as_rustfmt_orders_them() {
         assert_eq!(

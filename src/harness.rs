@@ -122,6 +122,9 @@ pub struct RecordOptions<'a> {
     /// Resolve npm packages the original imports from this folder's `node_modules`.
     pub resolve_from: Option<&'a Path>,
     pub node_args: &'a [String],
+    /// Run the original with no network, its repository read-only and CPU and memory limits
+    /// ([`crate::process::Sandbox`]).
+    pub sandbox: bool,
 }
 
 /// The dataclasses a Python file can take: its own and its package's, so a type imported from
@@ -286,12 +289,43 @@ pub(crate) fn generate_cases_salted(
                     i + 1
                 );
             }
+            let has_kwargs = match &case["kwargs"] {
+                Value::Null => false,
+                Value::Object(m) => !m.is_empty(),
+                _ => true,
+            };
+            if has_kwargs
+                && !matches!(
+                    manifest.language,
+                    crate::lang::Lang::Python | crate::lang::Lang::Ruby
+                )
+            {
+                bail!(
+                    "{}:{}: \"kwargs\" is only for Python and Ruby, and this unit is {}: pass these arguments in \"args\"",
+                    path.display(),
+                    i + 1,
+                    manifest.language.name()
+                );
+            }
             case["module"] = Value::String(module_for(&f.file)?);
             cases.push(case);
         }
     }
 
     Ok((cases, traps, regex_functions))
+}
+
+/// `--module` names a JS module the original is imported from, so only a TS/JS crate can
+/// take it; any other language would hand the path to its own driver as an import name.
+fn check_module(module: Option<&Path>, manifest: &Manifest) -> Result<()> {
+    if module.is_some() {
+        anyhow::ensure!(
+            manifest.language == crate::lang::Lang::Ts,
+            "--module is for TS/JS crates, and this crate is {}",
+            manifest.language.name()
+        );
+    }
+    Ok(())
 }
 
 /// `--count 0` with no `--inputs` (or `--from-tests`) would record nothing and replace
@@ -306,6 +340,114 @@ fn check_count(opts: &RecordOptions) -> Result<()> {
     Ok(())
 }
 
+/// Parts of an environment variable's name that say its value is a secret.
+const SECRET_NAME_PARTS: [&str; 8] = [
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "PASSPHRASE",
+    "CREDENTIAL",
+    "API_KEY",
+    "PRIVATE_KEY",
+];
+/// A shorter value is too likely to be an ordinary word to say it was recorded by accident.
+const MIN_SECRET_CHARS: usize = 8;
+
+/// Whether `line` of the recording holds `value`: in one of its decoded strings (a driver may
+/// escape `<` as `\u003c`, and the escape differs between languages), or, for a line that is
+/// not JSON, as written.
+fn line_holds(line: &str, value: &str) -> bool {
+    fn in_strings(json: &Value, value: &str) -> bool {
+        match json {
+            Value::String(text) => text.contains(value),
+            Value::Array(items) => items.iter().any(|item| in_strings(item, value)),
+            Value::Object(fields) => fields
+                .iter()
+                .any(|(key, item)| key.contains(value) || in_strings(item, value)),
+            _ => false,
+        }
+    }
+    match serde_json::from_str::<Value>(line) {
+        Ok(json) => in_strings(&json, value),
+        Err(_) => line.contains(value),
+    }
+}
+
+/// The environment variables with a secret-looking name whose value appears in the recorded
+/// `cases`, each with the functions whose cases hold it. Only names come back, never values.
+fn recorded_secrets(
+    cases: &str,
+    environment: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(String, Vec<String>)> {
+    let mut found = Vec::new();
+    for (name, value) in environment {
+        let upper = name.to_uppercase();
+        if value.chars().count() < MIN_SECRET_CHARS
+            || !SECRET_NAME_PARTS.iter().any(|part| upper.contains(part))
+        {
+            continue;
+        }
+        let mut functions: Vec<String> = Vec::new();
+        for line in cases.lines().filter(|line| line_holds(line, &value)) {
+            let function = serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|case| case["fn"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "?".to_string());
+            if !functions.contains(&function) {
+                functions.push(function);
+            }
+        }
+        if !functions.is_empty() {
+            found.push((name, functions));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Takes the recording away: removed, or, when the folder does not let it be removed, emptied.
+/// Returns what was done.
+fn discard_recording(path: &Path) -> std::io::Result<&'static str> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok("removed"),
+        Err(_) => std::fs::write(path, b"").map(|()| "emptied"),
+    }
+}
+
+/// Fails, after removing the recording, when `cases.jsonl` holds the value of a secret-looking
+/// environment variable. The file is meant to be committed. Variables whose name or value is not
+/// valid Unicode cannot be searched for as text and are skipped.
+fn refuse_recorded_secrets(cases_path: &Path) -> Result<()> {
+    let Ok(cases) = std::fs::read_to_string(cases_path) else {
+        return Ok(());
+    };
+    let environment = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
+    let found = recorded_secrets(&cases, environment);
+    if found.is_empty() {
+        return Ok(());
+    }
+    let done = discard_recording(cases_path).with_context(|| {
+        format!(
+            "the recording holds an environment secret and {} could be neither removed nor emptied: delete it by hand",
+            cases_path.display()
+        )
+    })?;
+    let listed: Vec<String> = found
+        .iter()
+        .map(|(name, functions)| format!("{name} (in {})", functions.join(", ")))
+        .collect();
+    bail!(
+        "the recording held the value of {}, and {} is meant to be committed: it was {done}. \
+         Record without those variables (`env -u NAME rust-anything record ...`), or change \
+         the functions or inputs that return them",
+        listed.join("; "),
+        CASES,
+        done = done
+    )
+}
+
 pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     check_count(opts)?;
     let crate_dir = std::path::absolute(opts.crate_dir)?;
@@ -314,6 +456,7 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         ..*opts
     };
     let manifest = Manifest::load(opts.crate_dir)?;
+    check_module(opts.module, &manifest)?;
     let (cases, traps, regex_functions) = generate_cases(opts, &manifest)?;
 
     let timed_out_path = opts.crate_dir.join(WORK_DIR).join(TIMED_OUT);
@@ -321,6 +464,7 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     let coverage_dir = opts.crate_dir.join(WORK_DIR).join(COVERAGE_DIR);
     let _ = std::fs::remove_dir_all(&coverage_dir);
     let out = record_with(opts, &manifest, &cases)?;
+    refuse_recorded_secrets(&out)?;
     let coverage = crate::recording::node_coverage(&coverage_dir, &manifest);
     crate::recording::save_fingerprint(opts.crate_dir, &manifest, coverage.as_ref())?;
     let mut outcome = summarize(opts, &out, traps, regex_functions, coverage)?;
@@ -334,34 +478,42 @@ pub(crate) fn record_with(
     manifest: &Manifest,
     cases: &[Value],
 ) -> Result<PathBuf> {
+    let sandbox = opts.sandbox.then_some(manifest.root.as_path());
     Ok(if manifest.language == crate::lang::Lang::Python {
-        crate::harness_py::record(opts.crate_dir, cases)?
+        crate::harness_py::record(opts.crate_dir, cases, sandbox)?
     } else if manifest.kind == Kind::CAbi {
-        crate::harness_c::record(opts.crate_dir, manifest, cases)?
+        crate::harness_c::record(opts.crate_dir, manifest, cases, sandbox)?
     } else if manifest.language == crate::lang::Lang::Go {
-        crate::harness_go::record(opts.crate_dir, manifest, cases)?
+        crate::harness_go::record(opts.crate_dir, manifest, cases, sandbox)?
     } else if manifest.language == crate::lang::Lang::Ruby {
-        crate::harness_ruby::record(opts.crate_dir, manifest, cases)?
+        crate::harness_ruby::record(opts.crate_dir, manifest, cases, sandbox)?
     } else if manifest.language == crate::lang::Lang::Php {
-        crate::harness_php::record(opts.crate_dir, manifest, cases)?
+        crate::harness_php::record(opts.crate_dir, manifest, cases, sandbox)?
     } else if manifest.language == crate::lang::Lang::Csharp {
-        crate::harness_csharp::record(opts.crate_dir, manifest, cases)?
+        crate::harness_csharp::record(opts.crate_dir, manifest, cases, sandbox)?
     } else if manifest.language == crate::lang::Lang::Powershell {
-        crate::harness_powershell::record(opts.crate_dir, manifest, cases)?
+        crate::harness_powershell::record(opts.crate_dir, manifest, cases, sandbox)?
+    } else if manifest.language == crate::lang::Lang::Swift {
+        crate::harness_swift::record(opts.crate_dir, manifest, cases, sandbox)?
     } else if manifest.language == crate::lang::Lang::Java {
-        crate::harness_java::record(opts.crate_dir, manifest, cases)?
+        crate::harness_java::record(opts.crate_dir, manifest, cases, sandbox)?
     } else if manifest.language == crate::lang::Lang::Kotlin {
-        crate::harness_kotlin::record(opts.crate_dir, manifest, cases)?
+        crate::harness_kotlin::record(opts.crate_dir, manifest, cases, sandbox)?
     } else {
-        record_node(opts, manifest, cases)?
+        record_node(opts, manifest, cases, sandbox)?
     })
 }
 
 /// Records on a connected Android device: the cases are generated here, the original Kotlin
 /// runs under ART, and the results come back as the same `cases.jsonl`.
 pub fn record_android(opts: &RecordOptions, device: Option<&str>) -> Result<RecordOutcome> {
+    anyhow::ensure!(
+        !opts.sandbox,
+        "`--sandbox` runs the original on this machine; it does not apply to `--profile android`"
+    );
     check_count(opts)?;
     let manifest = Manifest::load(opts.crate_dir)?;
+    check_module(opts.module, &manifest)?;
     let (cases, traps, regex_functions) = generate_cases(opts, &manifest)?;
     let _ = std::fs::remove_file(opts.crate_dir.join(WORK_DIR).join(TIMED_OUT));
     let out = crate::android_device::record(opts.crate_dir, &manifest, &cases, device)?;
@@ -416,7 +568,12 @@ fn summarize(
 }
 
 /// Runs the recorded inputs through Node: the original TS/JS, with the resolve hook.
-fn record_node(opts: &RecordOptions, manifest: &Manifest, cases: &[Value]) -> Result<PathBuf> {
+fn record_node(
+    opts: &RecordOptions,
+    manifest: &Manifest,
+    cases: &[Value],
+    sandbox: Option<&Path>,
+) -> Result<PathBuf> {
     let work = opts.crate_dir.join(WORK_DIR);
     std::fs::create_dir_all(&work)?;
     let script = work.join("record.mjs");
@@ -442,7 +599,7 @@ fn record_node(opts: &RecordOptions, manifest: &Manifest, cases: &[Value]) -> Re
         })
         .transpose()?;
     let record = |transform: bool| {
-        record_cases(cases, &work, &out, "node", |inputs, part| {
+        record_cases(cases, &work, &out, "node", sandbox, |inputs, part| {
             let mut cmd = Command::new("node");
             if transform {
                 // Enums and parameter properties need Node to transform TS, not only strip types.
@@ -591,6 +748,16 @@ pub(crate) fn ensure_built(crate_dir: &Path, manifest: &Manifest) -> Result<()> 
                 crate_dir.display()
             );
         }
+        Kind::Ffi
+            if manifest.language == crate::lang::Lang::Swift
+                && crate::harness_swift::built_file(crate_dir, manifest).is_none() =>
+        {
+            bail!(
+                "no built library in {} (run `rust-anything build {}` first)",
+                crate_dir.join("swift").display(),
+                crate_dir.display()
+            );
+        }
         _ => {}
     }
     Ok(())
@@ -610,6 +777,9 @@ fn stale_build(crate_dir: &Path, manifest: &Manifest) -> Option<PathBuf> {
         }
         Kind::Ffi if manifest.language == crate::lang::Lang::Powershell => {
             crate::harness_powershell::built_file(crate_dir, manifest)?
+        }
+        Kind::Ffi if manifest.language == crate::lang::Lang::Swift => {
+            crate::harness_swift::built_file(crate_dir, manifest)?
         }
         _ => return None,
     };
@@ -673,6 +843,9 @@ pub fn build(crate_dir: &Path) -> Result<PathBuf> {
         }
         Kind::Ffi if manifest.language == crate::lang::Lang::Powershell => {
             crate::harness_powershell::build(crate_dir, &manifest)
+        }
+        Kind::Ffi if manifest.language == crate::lang::Lang::Swift => {
+            crate::harness_swift::build(crate_dir, &manifest)
         }
         Kind::CAbi | Kind::Ffi => crate::harness_c::build(crate_dir, &manifest),
         Kind::Napi => {
@@ -816,6 +989,10 @@ pub fn verdict(rows: &[BenchRow], lang: crate::lang::Lang) -> Verdict {
             "Ship the faster functions. Keep the slower ones in the original (`bridge --keep`) or move their callers to Rust too: {}.",
             slower.join(", ")
         )
+    } else if rows.len() == 1 {
+        "Do not ship this unit for speed: calling across costs more than the work this function does. \
+         Port a bigger unit (this function together with its callers), so one call does more work."
+            .to_string()
     } else {
         "Do not ship this unit for speed: calling across costs more than the work these functions do. \
          Port a bigger unit (these functions together with their callers), so one call does more work."
@@ -972,6 +1149,9 @@ fn time_functions(opts: &BenchOptions) -> Result<Vec<BenchRow>> {
     }
     if manifest.language == crate::lang::Lang::Powershell {
         return crate::harness_powershell::bench(opts.crate_dir, &manifest, opts.min_ms);
+    }
+    if manifest.language == crate::lang::Lang::Swift {
+        return crate::harness_swift::bench(opts.crate_dir, &manifest, opts.min_ms);
     }
     if manifest.language == crate::lang::Lang::Java {
         return crate::harness_java::bench(opts.crate_dir, &manifest, opts.min_ms);
@@ -1165,6 +1345,7 @@ pub fn diff_android(
     jni_libs: Option<&Path>,
 ) -> Result<DiffOutcome> {
     let manifest = Manifest::load(opts.crate_dir)?;
+    check_module(opts.module, &manifest)?;
     diff_after(
         opts,
         crate::android_device::diff(opts.crate_dir, &manifest, device, jni_libs)?,
@@ -1223,6 +1404,9 @@ pub(crate) fn diff_exact(opts: &DiffOptions) -> Result<DiffOutcome> {
         crate_dir: &crate_dir,
         ..*opts
     };
+    if opts.module.is_some() {
+        check_module(opts.module, &Manifest::load(opts.crate_dir)?)?;
+    }
     if opts.module.is_none()
         && let Ok(manifest) = Manifest::load(opts.crate_dir)
         && let Some(built) = stale_build(opts.crate_dir, &manifest)
@@ -1275,6 +1459,12 @@ pub(crate) fn diff_exact(opts: &DiffOptions) -> Result<DiffOutcome> {
         && opts.module.is_none()
     {
         return crate::harness_powershell::diff(opts.crate_dir, &manifest);
+    }
+    if let Ok(manifest) = Manifest::load(opts.crate_dir)
+        && manifest.language == crate::lang::Lang::Swift
+        && opts.module.is_none()
+    {
+        return crate::harness_swift::diff(opts.crate_dir, &manifest);
     }
     if let Ok(manifest) = Manifest::load(opts.crate_dir)
         && manifest.language == crate::lang::Lang::Java
@@ -1384,6 +1574,22 @@ pub fn generate_salted(
     out
 }
 
+/// Paths for a `pathlib` parameter: relative and absolute, with no suffix, one and several, a
+/// dot file, a trailing slash, `..` and `.` segments, spaces and non-ASCII names, and the empty
+/// path (`Path("")` is `.`). None of them has to exist.
+const PATHS: &[&str] = &[
+    "",
+    ".",
+    "notes.txt",
+    "src/main.py",
+    "/tmp/report.tar.gz",
+    ".hidden",
+    "dir/",
+    "a/../b/./c.txt",
+    "my docs/ünïcödé 文件.md",
+    "/",
+];
+
 /// The semantic traps for a value of type `t`: what most often behaves differently once ported
 /// (string length and case, signed division and overflow, float printing, map and sort order).
 fn trap_values(t: &RType) -> Vec<Value> {
@@ -1456,6 +1662,7 @@ fn trap_values(t: &RType) -> Vec<Value> {
             json!({ "$bytes": [0, 1, 255] }),
             json!({ "$bytes": [104, 101, 108, 108, 111] }),
         ],
+        RType::Path => PATHS.iter().map(|p| json!({ "$path": p })).collect(),
         RType::Bool | RType::Unit => Vec::new(),
     }
 }
@@ -1655,6 +1862,8 @@ fn args_for(
     rng: &mut Rng,
 ) -> Vec<Value> {
     let mut args: Vec<Value> = Vec::new();
+    // The arguments before this index belong to parameters a call cannot leave out.
+    let mut required = 0;
     for p in params {
         match p.ts_type.as_str() {
             t if t.starts_with("len:") => continue,
@@ -1663,6 +1872,7 @@ fn args_for(
                 || t.starts_with("struct:") =>
             {
                 args.push(c_pointer_value(&p.ts_type, rng));
+                required = args.len();
                 continue;
             }
             _ => {}
@@ -1695,6 +1905,9 @@ fn args_for(
         } else {
             args.push(value(&t, rng));
         }
+        if !p.optional && !p.rest {
+            required = args.len();
+        }
     }
     // Search-like functions rarely hit on random text: often derive one string from another.
     let strings: Vec<usize> = (0..args.len()).filter(|&i| args[i].is_string()).collect();
@@ -1714,8 +1927,13 @@ fn args_for(
             }
         }
     }
-    // Trailing optional arguments: sometimes omit them, the way JS callers do.
-    while args.last().is_some_and(|a| a.get("$undefined").is_some()) && rng.below(2) == 0 {
+    // Trailing optional arguments: sometimes omit them, the way JS callers do. A parameter with
+    // no default keeps its argument: `def find(start, stop: Path | None)` cannot be called
+    // without `stop`, so leaving it out records a `TypeError` no caller sees.
+    while args.len() > required
+        && args.last().is_some_and(|a| a.get("$undefined").is_some())
+        && rng.below(2) == 0
+    {
         args.pop();
     }
     args
@@ -1788,6 +2006,7 @@ fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value 
         Shape::Int => value(&RType::Int, rng),
         Shape::Bool => value(&RType::Bool, rng),
         Shape::Bytes => value(&RType::Bytes, rng),
+        Shape::Path => value(&RType::Path, rng),
         Shape::Null => Value::Null,
         Shape::Undefined => json!({ "$undefined": true }),
         Shape::LitStr(text) => Value::String(text.clone()),
@@ -1893,6 +2112,7 @@ fn value(t: &RType, rng: &mut Rng) -> Value {
             let bytes: Vec<u64> = (0..len).map(|_| rng.below(256) as u64).collect();
             json!({ "$bytes": bytes })
         }
+        RType::Path => json!({ "$path": PATHS[rng.below(PATHS.len())] }),
         RType::Unit => json!({ "$undefined": true }),
         RType::Vec(inner) => Value::Array((0..rng.below(4)).map(|_| value(inner, rng)).collect()),
         RType::Opt(inner) => {
@@ -1934,7 +2154,7 @@ impl Rng {
 
 /// How long one recorded case may run before the original is stopped on it:
 /// `RUST_ANYTHING_CASE_TIMEOUT` seconds, 10 by default.
-fn case_timeout() -> std::time::Duration {
+pub(crate) fn case_timeout() -> std::time::Duration {
     std::env::var("RUST_ANYTHING_CASE_TIMEOUT")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
@@ -1946,12 +2166,14 @@ fn case_timeout() -> std::time::Duration {
 /// it starts to `RUST_ANYTHING_PROGRESS` and flushes each recorded line. A case that runs past
 /// the time limit (an input that makes the original allocate or loop for ever) stops the driver;
 /// the lines recorded so far are kept, that input is left out, and the driver goes on with the
-/// rest. Returns the inputs left out.
+/// rest. Returns the inputs left out. With `sandbox`, the repository kept read-only, the driver
+/// runs in a [`crate::process::Sandbox`] that may write only to `work` and its scratch folder.
 pub(crate) fn record_cases(
     cases: &[Value],
     work: &Path,
     out: &Path,
     what: &str,
+    sandbox: Option<&Path>,
     mut command: impl FnMut(&Path, &Path) -> Result<Command>,
 ) -> Result<Vec<Value>> {
     use std::process::Stdio;
@@ -1970,8 +2192,18 @@ pub(crate) fn record_cases(
         std::fs::write(&progress, "")?;
         let _ = std::fs::remove_file(&part);
         let mut cmd = command(&inputs, &part)?;
-        cmd.env("RUST_ANYTHING_PROGRESS", &progress)
-            .stdin(Stdio::null())
+        cmd.env("RUST_ANYTHING_PROGRESS", &progress);
+        let scratch = scratch_cwd(&mut cmd)?;
+        if let Some(read_only) = sandbox {
+            cmd = crate::process::Sandbox {
+                read_only,
+                scratch: scratch.as_ref().map_or(work, |s| s.0.as_path()),
+                writable: &[work],
+                loopback: false,
+            }
+            .wrap(&cmd, true)?;
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&stderr_path)?);
         #[cfg(unix)]
@@ -1979,7 +2211,6 @@ pub(crate) fn record_cases(
             use std::os::unix::process::CommandExt as _;
             cmd.process_group(0);
         }
-        let _scratch = scratch_cwd(&mut cmd)?;
         let mut child = cmd
             .spawn()
             .map_err(|e| crate::process::spawn_error(&cmd, what, e))?;
@@ -2043,6 +2274,12 @@ pub(crate) fn record_cases(
 pub(crate) const TIMED_OUT: &str = "timed-out.json";
 
 pub(crate) struct Scratch(PathBuf);
+
+impl Scratch {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -2563,6 +2800,81 @@ writeFileSync(outPath, JSON.stringify(summary, null, 2))
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_recorded_secret_is_found_by_the_variable_that_holds_it() {
+        let canary = ["EXAMPLE", "0000", "fake"].join("-");
+        let cases = format!(
+            "{{\"fn\": \"setting\", \"args\": [\"A\"], \"ok\": \"{canary}\"}}\n\
+             {{\"fn\": \"other\", \"args\": [], \"ok\": \"fine\"}}\n\
+             {{\"fn\": \"quoted\", \"args\": [], \"ok\": \"has \\\"quote\\\" and tab\\t\"}}\n"
+        );
+        let cases = cases.as_str();
+        let vars = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        };
+        // A secret-looking name whose value is in the recording is reported, value unnamed.
+        let found = super::recorded_secrets(cases, vars(&[("MY_API_TOKEN", &canary)]));
+        assert_eq!(
+            found,
+            [("MY_API_TOKEN".to_string(), vec!["setting".to_string()])]
+        );
+        // The value as JSON escapes it is found too.
+        let found =
+            super::recorded_secrets(cases, vars(&[("DB_PASSWORD", "has \"quote\" and tab\t")]));
+        assert_eq!(
+            found,
+            [("DB_PASSWORD".to_string(), vec!["quoted".to_string()])]
+        );
+        // Not reported: a name that is not secret-looking, a short value, a value that is absent.
+        let quiet = vars(&[
+            ("EDITOR_NAME", &canary),
+            ("API_TOKEN", "fine"),
+            ("GITHUB_TOKEN", "not-in-the-cases"),
+            ("GIT_AUTHOR_NAME", &canary),
+        ]);
+        assert!(super::recorded_secrets(cases, quiet).is_empty());
+    }
+
+    #[test]
+    fn a_secret_is_found_whichever_way_the_driver_escaped_it() {
+        // Go's `json.Marshal` writes `<` as `\u003c`; the value is the same once decoded.
+        let cases = "{\"fn\": \"setting\", \"args\": [], \"ok\": \"pre\\u003cfix-example\"}\n\
+                     {\"fn\": \"nested\", \"args\": [], \"ok\": {\"k\": [\"x pre<fix-example y\"]}}\n\
+                     not json pre<fix-example\n";
+        let vars = vec![("MY_SECRET".to_string(), "pre<fix-example".to_string())];
+        let found = super::recorded_secrets(cases, vars);
+        assert_eq!(
+            found,
+            [(
+                "MY_SECRET".to_string(),
+                vec!["setting".to_string(), "nested".to_string(), "?".to_string()]
+            )]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recording_that_cannot_be_removed_is_emptied() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("rust-anything-discard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cases.jsonl");
+        std::fs::write(&file, "secret\n").unwrap();
+        // A folder that does not allow removing files, with a file that can be written.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let done = super::discard_recording(&file);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Running as root removes it anyway; either way nothing readable is left.
+        assert!(matches!(done, Ok("emptied" | "removed")));
+        assert!(std::fs::read_to_string(&file).map_or(true, |text| text.is_empty()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_class_bench_row_is_failing_when_its_cases_do_not_match() {
         let outcome = DiffOutcome {
             missing: vec!["Gone".into()],
@@ -2759,6 +3071,110 @@ assert(round(new Uint8Array([1])) instanceof Uint8Array, 'bytes stay bytes')
         assert!(msg.contains("rust-anything doctor"), "{msg}");
         assert!(!msg.contains("os error"), "{msg}");
     }
+
+    fn param(name: &str, ts_type: &str, keyword_only: bool) -> crate::ts::exports::Param {
+        crate::ts::exports::Param {
+            name: name.into(),
+            ts_type: ts_type.into(),
+            keyword_only,
+            ..Default::default()
+        }
+    }
+
+    fn number_params(n: usize) -> Vec<crate::ts::exports::Param> {
+        (0..n)
+            .map(|i| param(&format!("p{i}"), "number", false))
+            .collect()
+    }
+
+    #[test]
+    fn intify_turns_integral_floats_into_ints() {
+        let mut args = serde_json::json!([3.0, -4.0, 0.0, 12345.0]);
+        super::intify(&number_params(4), &mut args);
+        assert_eq!(args.to_string(), "[3,-4,0,12345]");
+    }
+
+    #[test]
+    fn intify_keeps_fractions_negative_zero_and_huge_values() {
+        let mut args = serde_json::json!([2.5, -0.0, 1e15, -1e15, 999999999999999.0]);
+        super::intify(&number_params(5), &mut args);
+        let items = args.as_array().unwrap();
+        for item in &items[..4] {
+            assert!(item.is_f64(), "{item} should stay a float");
+        }
+        assert_eq!(items[0].as_f64(), Some(2.5));
+        assert!(items[1].as_f64().unwrap().is_sign_negative());
+        assert_eq!(items[2].as_f64(), Some(1e15));
+        assert_eq!(items[3].as_f64(), Some(-1e15));
+        assert!(items[4].is_i64());
+    }
+
+    #[test]
+    fn intify_leaves_other_types_and_non_arrays_alone() {
+        let params = vec![
+            param("s", "string", false),
+            param("n", "number", false),
+            param("u", "unknown", false),
+        ];
+        let mut args = serde_json::json!([3.0, 4.0, 5.0]);
+        super::intify(&params, &mut args);
+        assert_eq!(args.to_string(), "[3.0,4,5.0]");
+        let mut extra = serde_json::json!([1.0, 2.0]);
+        super::intify(&number_params(1), &mut extra);
+        assert_eq!(extra.to_string(), "[1,2.0]");
+        let mut not_array = serde_json::json!({"a": 1.0});
+        super::intify(&number_params(1), &mut not_array);
+        assert_eq!(not_array, serde_json::json!({"a": 1.0}));
+        let mut strings = serde_json::json!(["3.0"]);
+        super::intify(&number_params(1), &mut strings);
+        assert_eq!(strings, serde_json::json!(["3.0"]));
+    }
+
+    #[test]
+    fn split_keyword_only_moves_named_arguments_into_kwargs() {
+        let params = vec![
+            param("a", "number", false),
+            param("sep", "string", true),
+            param("b", "number", false),
+            param("end", "string", true),
+        ];
+        let mut case = serde_json::json!({"args": [1, "-", 2, "!"]});
+        super::split_keyword_only(&params, &mut case);
+        assert_eq!(
+            case,
+            serde_json::json!({"args": [1, 2], "kwargs": {"sep": "-", "end": "!"}})
+        );
+    }
+
+    #[test]
+    fn split_keyword_only_leaves_out_an_undefined_keyword_argument() {
+        let params = vec![param("a", "number", false), param("sep", "string", true)];
+        let mut case = serde_json::json!({"args": [1, {"$undefined": true}]});
+        super::split_keyword_only(&params, &mut case);
+        assert_eq!(case, serde_json::json!({"args": [1], "kwargs": {}}));
+    }
+
+    #[test]
+    fn split_keyword_only_changes_nothing_without_keyword_only_params() {
+        let params = vec![param("a", "number", false), param("b", "number", false)];
+        let mut case = serde_json::json!({"args": [1, 2]});
+        super::split_keyword_only(&params, &mut case);
+        assert_eq!(case, serde_json::json!({"args": [1, 2]}));
+    }
+
+    #[test]
+    fn split_keyword_only_keeps_extra_arguments_and_skips_a_case_without_args() {
+        let params = vec![param("sep", "string", true)];
+        let mut case = serde_json::json!({"args": ["-", 9]});
+        super::split_keyword_only(&params, &mut case);
+        assert_eq!(
+            case,
+            serde_json::json!({"args": [9], "kwargs": {"sep": "-"}})
+        );
+        let mut no_args = serde_json::json!({"name": "f"});
+        super::split_keyword_only(&params, &mut no_args);
+        assert_eq!(no_args, serde_json::json!({"name": "f"}));
+    }
 }
 
 #[cfg(test)]
@@ -2828,6 +3244,17 @@ mod verdict_tests {
                 .advice
                 .starts_with("No call overhead")
         );
+    }
+
+    #[test]
+    fn advice_for_one_function_says_this_function() {
+        let v = verdict(&[row("twice", 0.38)], crate::lang::Lang::Ts);
+        assert!(
+            v.advice.contains("this function together with its callers"),
+            "{}",
+            v.advice
+        );
+        assert!(!v.advice.contains("these functions"), "{}", v.advice);
     }
 
     #[test]

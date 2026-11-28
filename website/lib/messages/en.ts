@@ -2,7 +2,7 @@ export const en = {
   meta: {
     title: 'Rewrite your whole app in Rust, piece by piece',
     description:
-      'Rewrite your app in Rust piece by piece, checked against the original at every step. CLIs, servers and libraries in TypeScript/JavaScript, Python, C, Go, Ruby, Java, Kotlin, PHP, PowerShell and C#.',
+      'Migrate your app to Rust piece by piece, checked against the original at every step. CLIs, servers and libraries in TypeScript/JavaScript, Python, C, Go, Ruby, Java, Kotlin, PHP, PowerShell and C#.',
   },
   ui: {
     docs: 'Docs',
@@ -132,13 +132,13 @@ export const en = {
   },
   home: {
     stats: [
-      { v: '32', unit: 'x', k: 'Fuse.js search per query on 50,000 strings, Apple M4' },
+      { v: '32', unit: 'x', k: 'Fuse.js search per query on 50,000 strings, Apple M4, 10 cores' },
       { v: '3.5', unit: 'MB', k: 'json-server idle memory after the lift, from 74 MB in Node' },
       { v: '514/514', unit: '', k: 'json-server HTTP cases matching on a pure Rust binary' },
       { v: '10', unit: '', k: 'languages: eight with verified ports, Kotlin and PowerShell tested end to end' },
     ],
     installTitle: 'Install',
-    installDesc: 'Install the CLI, then register the MCP server and the workflow skill with Claude Code, Codex, Cursor and Gemini CLI.',
+    installDesc: 'Install the CLI, then register the MCP server and the workflow skill with Claude Code, Codex, Cursor, Gemini CLI and OpenCode.',
     installNote: 'Prebuilt binaries for macOS, Linux and Windows are on each [GitHub release]({releases}).',
     agentPrompt: 'Install Rust Anything: run `cargo install rust-anything`, then `rust-anything setup`.',
     agentRestart: 'Tell me when to restart you.',
@@ -197,10 +197,10 @@ export const en = {
         href: '/docs/real-world/fuse-js',
         kind: 'Fuse.js · string-list search',
         big: '32x',
-        text: 'Faster per query on 50,000 strings (91.2 ms → 2.8 ms, Apple M4). 3,414/3,414 recorded cases match; results byte-identical to Fuse on 360 searches.',
+        text: 'Faster per query on 50,000 strings (91.2 ms → 2.8 ms, Apple M4, 10 cores). 3,414/3,414 recorded cases match; results byte-identical to Fuse on 360 searches.',
         rows: [
-          { k: '10,000 strings', v: '27 to 30x' },
-          { k: '1,000 strings', v: '18x' },
+          { k: '10,000 strings, all cores', v: '27 to 30x' },
+          { k: '1,000 strings, all cores', v: '18x' },
           { k: '50,000 strings, one core', v: '5.3x', slow: true },
         ],
       },
@@ -211,8 +211,8 @@ export const en = {
         text: 'Cases match, 340 of them captured from its own Jest tests. A good port and a bad speed target, and `bench` says so.',
         rows: [
           { k: 'Per call, over the recorded cases', v: '0.56x', slow: true },
-          { k: 'Batch, parse x100,000', v: '18x' },
-          { k: 'Batch, format x100,000', v: '0.8x', slow: true },
+          { k: 'Batch, parse x100,000, all cores', v: '18x' },
+          { k: 'Batch, format x100,000, all cores', v: '0.8x', slow: true },
         ],
       },
     ],
@@ -279,7 +279,7 @@ export const en = {
     ],
     installSteps: [
       { title: 'Install the CLI', text: 'One binary from cargo or npm.' },
-      { title: 'Register it with your agent', text: '`rust-anything setup` adds the MCP server and the skill to Claude Code, Codex, Cursor and Gemini CLI.' },
+      { title: 'Register it with your agent', text: '`rust-anything setup` adds the MCP server and the skill to Claude Code, Codex, Cursor, Gemini CLI and OpenCode.' },
       { title: 'Ask for the slow part', text: 'Say "move the hot loop to Rust". The agent profiles, records, ports and stops when every case matches.' },
     ],
     commands: [
