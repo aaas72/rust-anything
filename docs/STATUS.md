@@ -1,6 +1,6 @@
 # Status
 
-What works, and how each part was last checked. Updated 2026-11-23.
+What works, and how each part was last checked. Updated 2026-11-28.
 
 **Verified**: run end to end (bridge, record, port, diff, gate) on real code someone else wrote,
 named below. **Tested**: covered by this repository's tests on fixtures written for them, not yet
@@ -22,6 +22,7 @@ front door); units cannot be bridged yet.
 | PHP | Verified | PEAR `XML_Util` 1.4.5 behind a facade (2026-11-22) | 1,838/1,838; gate passes. Top-level functions with scalar, string, list and assoc-array parameters, through `ext-ffi`; static methods, classes, objects, references, variadics, callables and generators stay in PHP with the reason; no `shadow`, no `--batch` |
 | PowerShell | Tested | none | `analyze`, bridge, record, build, diff, gate, `enable` and `disable` on a `.psm1` fixture (`tests/powershell.rs`, PowerShell 7.7 on macOS; CI runs it with `pwsh` on Linux and Windows). Functions with string, integer, double, bool/switch, array, hashtable and untyped parameters; filters, `process` blocks, pipeline input, script blocks, `[ref]` and other .NET types stay in PowerShell with the reason; no `shadow`, no `--batch`, no `profile` |
 | C# | Verified | Google.Protobuf 3.29.0's `CodedOutputStream.ComputeSize.cs` (2026-11-22) | 16 public static methods (6 kept in C#), 2,941/2,941 with 2 lone-surrogate cases listed in `known-diffs.jsonl`; gate passes. Records and POCOs as arguments, defaults, nullable, lists and dictionaries, and nested (`+`) exception types are tested on a fixture (`tests/loop.rs`); `shadow` and `--batch` are not available for C#; needs `dotnet` on PATH, so CI skips it |
+| Swift | Tested | none | `analyze`, bridge, record, build, diff and gate on a SwiftPM fixture (`tests/swift.rs`, Swift 6.4 on macOS arm64; not yet run on Linux or Windows). Top-level functions with `String`, integer, `Double`/`Float`, `Bool`, optional, array and `[String: T]` parameters and results, and `throws`: thrown errors are compared by type and `String(describing:)`, and an `Int` overflow is recorded as a trap and matched by a port that panics (the crate builds with `overflow-checks`). A port counting `chars()` where Swift counts graphemes, and one using `wrapping_add`, both fail `diff`. Methods, extensions, closures, `inout`, generics, `async`, `Set` and project types stay in Swift with the reason; printed output is not captured; no `shadow`, `--batch`, `bench` or `profile`; skipped without `swiftc` |
 
 Details of every run: [real-world.md](real-world.md) (TS/JS) and
 [real-world-languages.md](real-world-languages.md) (the others).
@@ -31,25 +32,28 @@ Details of every run: [real-world.md](real-world.md) (TS/JS) and
 | Command | Status | Notes |
 | --- | --- | --- |
 | `analyze` | Verified | every language above, x18n's 142 units |
-| `bridge`, `record`, `diff`, `gate`, `build` | Verified | the runs above; `bridge --as-json` on json-server's `paginate`; PHP and C# units in `tests/loop.rs` (skipped without `php` with FFI or without `dotnet`), PowerShell units in `tests/powershell.rs` (skipped without `pwsh` 7.4+) |
+| `bridge`, `record`, `diff`, `gate`, `build` | Verified | the runs above; `bridge --as-json` on json-server's `paginate`; PHP and C# units in `tests/loop.rs` (skipped without `php` with FFI or without `dotnet`), PowerShell units in `tests/powershell.rs` (skipped without `pwsh` 7.4+), Swift units in `tests/swift.rs` (skipped without `swiftc`) |
 | `build --profile android` | Tested | Kotlin fixture, one ABI per test run (all three built by hand), entry points and 16 KB alignment checked; `armeabi-v7a` library loaded on an Android 11 TV and called through JNI |
 | `record`/`diff --profile android` | Tested | Kotlin fixture on an Android 11 TV: record 291 cases under ART, then diff against the Android `.so` (12 of them did not match yet, not investigated); guarded test `tests/android_device.rs` skips without a device |
 | Types for untyped JS in `bridge` and `analyze` (sibling `.d.ts`/`.d.mts`/`.d.cts`, then JSDoc) | Tested | `tests/untyped_js_types.rs`; `analyze` uses `bridge`'s rules; tested there with a `.d.ts`, a class method and an alias (`tests/analyze.rs`) |
+| Calls followed in `bridge` and `analyze` (Java, Kotlin) | Tested | a function reaching a class object through another function of the unit stays in the original, chains named (`tests/state_through_calls.rs`); other languages do not list calls yet |
 | `bench` | Verified | the runs above; numbers in [real-world.md](real-world.md) |
 | `fuzz` | Tested | TS/JS: finds a planted mismatch the recording missed, `--keep` makes `gate` fail (`tests/fuzz.rs`); other languages share the record/diff path untested |
 | `record --pin-clock` | Tested | TS/JS (napi): a unit using `Date.now()` and `Math.random` recorded and matched by a Rust port (`tests/fuzz.rs`); Python driver shares the algorithm, untested on a real port |
 | `record --from-tests` | Verified (TS/JS), Tested (Python) | vercel/ms's Jest suite |
+| `record --sandbox`, `app record --sandbox` | Tested (macOS) | `tests/sandbox.rs` on macOS 27.3 with sandbox-exec: a Python unit and a Python CLI that connect to a local port and write into their own folder do both without the flag and neither with it; a Python server still answers on loopback, and a CLI's effect sinks were checked by hand. The Linux path (bubblewrap, `--unshare-net`, read-only root) is written but not run yet: the tests skip without a working `bwrap`, and on Linux `--http` and effects do not combine with the flag. Not on Windows |
 | Coverage of the original in `record` and `gate` | Verified (TS/JS) | Fuse.js: cases run 81% of the lines it imports; other languages do not measure it yet |
 | `--batch` | Verified | Fuse.js, vercel/ms, x18n search |
 | wasm bridge (`--kind wasm`) | Verified | x18n search |
 | `shadow` | Verified | x18n's `packages/core` |
-| `profile` | Tested | Child-process waits checked by hand on macOS arm64, 2026-11-23: a Node script running `execSync('sleep 0.2')` 10 times shows 99% of 2120 ms in `sleep` from `run.js:12`, and `go` stops with that advice; a Python script with five `subprocess.run(["sleep", "0.1"])` and one `os.system("sleep 0.1")` shows 83% of 787 ms with Xcode's Python 3.9, and 84% of 794 ms from a venv of it. `go` passes over a hot function whose own `child_pct` is 50% or more and stops when the run's is; hand-built profiles in `profile::tests` and `go::tests`. An async `spawn`/`exec` waits while the thread is idle and is not listed |
+| `profile` | Tested | Child-process waits checked by hand on macOS arm64, 2026-11-23: a Node script running `execSync('sleep 0.2')` 10 times shows 99% of 2120 ms in `sleep` from `run.js:12`, and `go` stops with that advice; a Python script with five `subprocess.run(["sleep", "0.1"])` and one `os.system("sleep 0.1")` shows 83% of 787 ms with Xcode's Python 3.9, and 84% of 794 ms from a venv of it. `go` passes over a hot function whose own `child_pct` is 50% or more and stops when the run's is; hand-built profiles in `profile::tests` and `go::tests`. An async `spawn`/`exec` waits while the thread is idle and is not listed. Java: `tests/profile.rs` profiles a workload that starts a second JVM and fails unless that JVM's stdout holds only what it printed, as Gradle's JDK probe does (Windows 11, Temurin 21) |
 | `go` | Verified (fixtures) | Run with `--agent claude` (Claude Code 2.1.308) on macOS arm64, 2026-11-22. Python `tests/fixtures/go-fuzzy`: picks `dedupe` over `levenshtein`, 207 cases, ported in one turn, 207/207, gate passes, switched on. TS `tests/fixtures/go-search-ts`: picks `score`, called per item by `main`, with `--batch score:text`, 1,233 cases (1,000 captured from the run), ported in one turn, 1,233/1,233, gate passes; `bench` times it 7.6x slower per call, so it stays off and `go` points at `ScoreBatch`, which the fixture's app then used with the same 1,494,560 hits. Not run with `codex` |
 | `enable`, `disable` | Tested | TS/JS (napi, ESM) and Python: callers get the stand-in Rust module, the kill switch brings the original back, disable restores the file byte for byte (`tests/switch.rs`); wasm units untested |
-| `report` | Tested | Markdown and SVG in `src/card.rs`; the `go` fixture above by hand (207/207, `bench` on a loaded machine, so its number is not published) |
+| `report` | Tested | Markdown and SVG in `src/card.rs`, including the end state, intended differences and kept exports; the `go` fixture above by hand (207/207, `bench` on a loaded machine, so its number is not published) |
 | Shared build cache, `clean` | Tested | one owner per package name and per-crate copies in `src/cache.rs`; two crates named alike built into one shared folder keep their own library in `tests/switch.rs`. Front doors keep their own `target/` |
 | `map` | Tested | ports, upstream changes and `--crates` in `tests/port_map.rs` |
 | `gate`'s cheat guard (`literals`, `tests`, edited `cases.jsonl`) | Tested | a TS/JS stand-in crate in `tests/loop.rs` (three recorded outputs written into the port fail, `// recorded-literal:` lets them pass, a removed case fails while an appended one passes, a removed assertion fails) and literal scanning in `src/gate.rs`; not yet run on a real port |
+| Audit log (rust/audit.jsonl), `log` | Tested | `tests/audit.rs`: `enable` (`--force`, `--only`) and `disable` append one entry each and keep earlier lines byte for byte, a torn line is skipped and the next entry starts on its own line, `log` on a repository without a log writes nothing, `map` shows the last switch, the MCP `log` tool reads the same entries; gate entries (pass, then fail with the failed checks and case counts) in `tests/fuzz.rs`; `app wire` and `app lift` entries (refused lifts left out) in `tests/app.rs`'s lift runs. Not yet kept on a real port |
 | `rules` (rust/RULES.md) | Tested | `tests/rules.rs` (add, duplicates skipped, a crate folder resolves to its repository, `go`'s TASK.md carries the rules) and the MCP prompts in `src/mcp_prompts.rs`; not yet measured with an agent |
 | `app record`, `app replay` | Verified (servers and CLIs) | json-server: 514 HTTP cases with `--fresh`, `--arg`, `--pace`; Prettier: 17,224 CLI cases with `--inputs`, 63 of them with config files around the input; CLIs in `tests/app.rs`, CLI `--fresh` in `tests/app_fresh.rs` |
 | `app shadow` (servers) | Tested | a TS server shadowed by a build with a changed message: clients get the original's answers, one body mismatch logged without values, `--keep` re-recorded as a case (`tests/http.rs`); a Python server whose build mails twice mails once for real, the build into the sink (`tests/effects.rs`) |
@@ -60,7 +64,11 @@ Details of every run: [real-world.md](real-world.md) (TS/JS) and
 | `package` | Tested (libraries), Verified (CLI front doors) | napi, wasm and PyO3 demos installed from their packages on macOS arm64 (2000/2000, 2000/2000, 1144/1144); Prettier and ESLint front doors installed from their npm tarballs on macOS arm64 and replayed (17,224/17,224 at 7.9% fallback; 10,492/10,585, the other 93 print ESLint's install path exactly as ESLint 10.15.0 from the same install does); napi tarball install and fallback, and the CLI launcher, postinstall swap and pinned original in `tests/package.rs`; the generated GitHub workflows and `ports-npm.yml` have not run yet |
 | MCP server (`mcp`) | Tested | protocol test in `src/mcp.rs` |
 | The skill (`skills/rust-anything`) | Tested (static), Not yet measured (agent runs) | `tests/skill.rs`: front matter, every `rust-anything` command and `app` subcommand it names exists, links resolve. `scripts/skill-eval/run.py` A/Bs skill versions by gate pass rate, turns and cost on a fixed task; its harness has not been run end to end with an agent yet and only one task (`py-slug`) exists, so no skill-wording result is claimed |
-| `setup` | Tested | registers the MCP server (and the skill, where the agent reads skills) with Claude Code, Codex, Cursor, Gemini CLI and OpenCode; per-agent tests in `src/setup.rs`, read back in `src/doctor.rs` and `tests/doctor.rs`. The OpenCode entry was also confirmed by OpenCode 2.3.2 itself (`mcp.servers`, `command` as an array) |
+| `setup` | Tested | registers the MCP server (and the skill, where the agent reads skills) with Claude Code, Codex, Cursor, Gemini CLI and OpenCode; per-agent tests in `src/setup.rs`, read back in `src/doctor.rs` and `tests/doctor.rs`. The OpenCode entry was also confirmed by OpenCode 2.3.2 itself (`mcp.servers`, `command` as an array). A copy run from npx's cache writes `npx -y rust-anything@<version> mcp` (unit test only; not yet run through a real `npx`) |
+| GitHub Action (`action.yml`) | Tested | its gate step was run by hand on `demo/fixtures/async-rs` (900/900, exit 0) and on a copy whose `upper` lowercases (607/900, exit 1); the npm install step and a real Actions run are not yet tried |
+| `bridge --end-state`, `gate`'s count of new known diffs | Tested | `tests/end_state.rs` bridges a Python unit with and without the flag; unit tests in `src/bridge.rs` (old manifests load without one), `src/gate.rs` and `src/mcp.rs`; not yet run on a real port |
+| MCP skills extension (`skills/list`, `skills/get`, `resources/read`) | Tested | unit tests in `src/mcp.rs` against the SEP-2640 message shapes, SHA-256 checked on known vectors; not yet tried with a real client such as VS Code |
+| Evals (`evals/`) | Tested | cases load with `claude plugin eval --max-cost-usd 0`; `score.py` checked on hand-made workspaces (rust-anything's flow and hand-written bindings pass the runs-in-Rust probe, untouched originals fail it); no agent has run the current prompts |
 
 ## Which command covers which language
 
@@ -82,7 +90,7 @@ prints what to use instead.
 | PHP | yes | yes (`php -S` front door) | JSON dispatcher over `ext-ffi` | yes (`php` with FFI) | no | no | no (SPX or Xdebug) | no |
 | C# | yes | yes (ASP.NET) | JSON dispatcher over P/Invoke | yes (`dotnet` on PATH) | no | no | no (`dotnet-trace`) | no |
 | C++ | no | yes (any program: `app record`/`app replay`) | no | no | no | no | no | no |
-| Swift | no | yes (any program: `app record`/`app replay`) | no | no | no | no | no | no |
+| Swift | yes | yes (any program: `app record`/`app replay`) | JSON dispatcher over the C ABI (module map) | yes (`swiftc` on PATH) | no | no | no (Instruments) | no |
 | Dart | no | yes (any program: `app record`/`app replay`) | no | no | no | no | no | no |
 | PowerShell | yes | yes (any program: `app record`/`app replay`) | JSON dispatcher over P/Invoke (Reflection.Emit) | yes (`pwsh` 7.4+) | no | yes | no (`Measure-Command`; start-up first) | no |
 | CUDA | no | yes (any program: `app record`/`app replay`) | no | no | no | no | no | no |
@@ -94,9 +102,9 @@ switches TS/JS, Python and PowerShell ports in place and points everything else 
 
 Where the cells come from: entry points in `whole_app.rs`, the unit-bridge guard in `lang/mod.rs`,
 the per-shape branches in `shadow.rs`, `enable.rs`'s `is_supported`, `profile.rs`'s alternatives for
-C, Kotlin, PHP, C# and PowerShell, and `package.rs`'s layout match.
+C, Kotlin, PHP, C#, PowerShell and Swift, and `package.rs`'s layout match.
 
-C++, Swift, Dart, CUDA and Assembly have no adapter yet, so `analyze` does not read their source; their
+C++, Dart, CUDA and Assembly have no adapter yet, so `analyze` does not read their source; their
 programs still run through the whole-app flow, which compares any runnable program's output.
 CMake is read only as part of C project discovery. Requested in #200, where the order is tracked.
 `go` needs `profile`, so it runs where `profile` does.
@@ -106,6 +114,7 @@ CMake is read only as part of C project discovery. Requested in #200, where the 
 CI installs Node, Python, Go, Ruby and Java on macOS and Windows, and runs the PowerShell tests
 with `pwsh` on Linux, macOS and Windows (installed when the runner image lacks it). It does not
 install PHP, .NET, Kotlin, the Android NDK or an Android device, so the PHP, C#, Kotlin and Android
-tests skip there and run only on a machine that has them. The Windows job runs only the
+tests skip there and run only on a machine that has them. `tests/swift.rs` runs wherever `swiftc`
+is on PATH (GitHub's macOS images ship Xcode); it has been run on macOS arm64 only. The Windows job runs only the
 `app::tests::shell_words` unit tests and the `analyze`, `diff_missing_folder`, `doctor` and `native`
 suites; the rest of `cargo test` runs on Ubuntu and macOS.

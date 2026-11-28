@@ -299,6 +299,42 @@ impl Normalizers {
         out
     }
 
+    /// Which file of `actual` each file of `expected` is: the one at the same path, or else one
+    /// whose path differs only where a normalizer matches (a file named by a time or an id).
+    /// Several such files with the same shape pair up in sorted order.
+    pub(crate) fn pair_files<'a>(
+        &self,
+        expected: impl Iterator<Item = &'a PathBuf>,
+        actual: impl Iterator<Item = &'a PathBuf> + Clone,
+    ) -> BTreeMap<PathBuf, PathBuf> {
+        let exact: BTreeSet<&PathBuf> = actual.clone().collect();
+        let mut pairs = BTreeMap::new();
+        let mut loose: BTreeMap<String, Vec<&PathBuf>> = BTreeMap::new();
+        for path in expected {
+            if exact.contains(path) {
+                pairs.insert(path.clone(), path.clone());
+            } else {
+                let shape = self.apply(&path.to_string_lossy());
+                if shape != path.to_string_lossy() {
+                    loose.entry(shape).or_default().push(path);
+                }
+            }
+        }
+        for (shape, wanted) in loose {
+            // A file already paired by its exact path is a key of `pairs` (it maps to itself).
+            let found: Vec<&PathBuf> = actual
+                .clone()
+                .filter(|path| {
+                    !pairs.contains_key(*path) && self.apply(&path.to_string_lossy()) == shape
+                })
+                .collect();
+            for (path, other) in wanted.into_iter().zip(found) {
+                pairs.insert(path.clone(), other.clone());
+            }
+        }
+        pairs
+    }
+
     fn canonical(&self, text: &str) -> String {
         if self.key_order {
             sort_json_text(text)
@@ -388,13 +424,17 @@ fn run_case(
     timeout: Duration,
     effects: Option<&crate::effects::EffectsConfig>,
     base: Option<&Path>,
+    sandboxed: bool,
 ) -> Result<Run> {
     let sandbox = temp_dir("run")?;
-    let result = run_in(command, repo, case, timeout, &sandbox, effects, base);
+    let result = run_in(
+        command, repo, case, timeout, &sandbox, effects, base, sandboxed,
+    );
     let _ = std::fs::remove_dir_all(&sandbox);
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_in(
     command: &[String],
     repo: &Path,
@@ -403,6 +443,7 @@ fn run_in(
     sandbox: &Path,
     effects: Option<&crate::effects::EffectsConfig>,
     base: Option<&Path>,
+    sandboxed: bool,
 ) -> Result<Run> {
     let work = sandbox.join("cwd");
     std::fs::create_dir_all(&work)?;
@@ -445,10 +486,7 @@ fn run_in(
     let mut cmd = Command::new(resolve_word(repo, program));
     cmd.args(rest.iter().map(|w| resolve_word(repo, w)))
         .args(&case.args)
-        .current_dir(&work)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .current_dir(&work);
     if !case.inherit_env {
         cmd.env_clear();
     }
@@ -467,6 +505,18 @@ fn run_in(
         cmd.envs(sinks.env());
     }
     cmd.envs(&case.env).env(FALLBACK_ENV, &log);
+    if sandboxed {
+        cmd = crate::process::Sandbox {
+            read_only: repo,
+            scratch: sandbox,
+            writable: &[],
+            loopback: sinks.is_some(),
+        }
+        .wrap(&cmd, case.inherit_env)?;
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -1393,7 +1443,7 @@ fn read_inputs(path: &Path) -> Result<Vec<(Option<String>, Case)>> {
             continue;
         }
         let input: Input = serde_json::from_str(line)
-            .with_context(|| format!("{}:{}: expected {{\"args\": [...], \"stdin\": ..., \"env\": {{...}}, \"files\": {{path: text}}}}", path.display(), n + 1))?;
+            .with_context(|| format!("{}:{}: expected {{\"name\": ..., \"args\": [...], \"stdin\": ..., \"env\": {{...}}, \"files\": {{path: text}}, \"remove\": [paths]}}; \"remove\" deletes paths from the --fresh copy before the case runs", path.display(), n + 1))?;
         let mut case = Case::new(input.args);
         case.stdin = input.stdin.map(String::into_bytes);
         case.env = input.env;
@@ -1614,6 +1664,10 @@ pub struct RecordOptions<'a> {
     /// Servers: a request that says the app is ready once it answers, e.g. `GET /health`; kept from
     /// the last recording when `None`.
     pub ready_request: Option<&'a str>,
+    /// Run the original with no network, the repository read-only and CPU and memory limits
+    /// ([`crate::process::Sandbox`]); loopback stays open for a server and effect sinks where
+    /// the sandbox allows it (macOS).
+    pub sandbox: bool,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -1627,6 +1681,10 @@ pub struct RecordOutcome {
     pub cases: usize,
     pub examples: usize,
     pub inputs: usize,
+    /// Runs with no arguments, recorded because no examples or inputs were found (the
+    /// `no-args` case).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub no_args: usize,
     pub traps: usize,
     /// Unique traps dropped after hitting `MAX_TRAPS`.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -1716,6 +1774,13 @@ pub(crate) fn drop_stale(outcome: &mut RecordOutcome, previous: &[String]) -> Re
 fn any_base_reads(read: &BTreeSet<PathBuf>, path: &Path, resolved: Option<&Path>) -> bool {
     read.iter()
         .any(|base| base.starts_with(path) || resolved.is_some_and(|r| base.starts_with(r)))
+}
+
+fn any_base_reaches(read: &BTreeSet<PathBuf>, path: &Path, resolved: Option<&Path>) -> bool {
+    any_base_reads(read, path, resolved)
+        || read
+            .iter()
+            .any(|base| path.starts_with(base) || resolved.is_some_and(|r| r.starts_with(base)))
 }
 
 /// The `fs.base` folders that the cases in `dir` other than `going` read, each as written (joined
@@ -1837,9 +1902,11 @@ fn settle(norm: &Normalizers, case: &Case, one: &Run, two: &Run) -> Recorded {
         _ => (None, None),
     };
     let (w1, w2) = (one.written(case), two.written(case));
+    let pairs = norm.pair_files(w1.keys(), w2.keys());
     let mut unstable = one.status != two.status
         || one.removed != two.removed
-        || !w1.keys().eq(w2.keys())
+        || w1.len() != w2.len()
+        || pairs.len() != w1.len()
         || (binary && (out_noise.is_some() || err_noise.is_some()));
     let mut noise: Vec<(String, NoiseKind)> = [
         ("stdout", out_noise),
@@ -1851,7 +1918,7 @@ fn settle(norm: &Normalizers, case: &Case, one: &Run, two: &Run) -> Recorded {
     .collect();
     let mut written = BTreeMap::new();
     for (path, a) in &w1 {
-        let b = w2.get(path).unwrap_or(a);
+        let b = pairs.get(path).and_then(|other| w2.get(other)).unwrap_or(a);
         let (bytes, file_noise, file_bin) = settle_text(norm, a, b);
         unstable |= file_bin && file_noise.is_some();
         if let Some(kind) = file_noise {
@@ -2151,9 +2218,12 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
             bases.push(case);
         }
     }
+    let mut no_args_fallback = false;
     if bases.is_empty() {
         let case = Case::new(Vec::new());
-        push("example", 1, Some("no-args".to_string()), case.clone());
+        if push("example", 1, Some("no-args".to_string()), case.clone()) {
+            no_args_fallback = true;
+        }
         bases.push(case);
     }
     let mut traps_dropped = 0usize;
@@ -2167,13 +2237,36 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         }
     }
 
+    // The fallback went into an empty `planned`, so it is its first entry; read it only now that
+    // the last `push` (which borrows `planned` mutably) is done.
+    let no_args_name = if no_args_fallback {
+        planned.first().map(|(name, _)| name.clone())
+    } else {
+        None
+    };
     let timeout = Duration::from_secs(config.timeout_secs);
     let effects = config.effects.as_ref();
     let base = crate::http::snapshot_to(&repo, &config.fresh, &cases_dir(&repo).join(FRESH_DIR))?;
     let base = base.as_deref();
     let run_twice = |(_, case): &(String, Case)| -> Result<(Run, Run)> {
-        let one = run_case(&config.run, &repo, case, timeout, effects, base)?;
-        let two = run_case(&config.run, &repo, case, timeout, effects, base)?;
+        let one = run_case(
+            &config.run,
+            &repo,
+            case,
+            timeout,
+            effects,
+            base,
+            opts.sandbox,
+        )?;
+        let two = run_case(
+            &config.run,
+            &repo,
+            case,
+            timeout,
+            effects,
+            base,
+            opts.sandbox,
+        )?;
         Ok((one, two))
     };
     let runs = if effects.is_some_and(crate::effects::EffectsConfig::serial) {
@@ -2189,6 +2282,7 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         cases: 0,
         examples: counts[0],
         inputs: counts[1],
+        no_args: 0,
         traps: counts[2],
         traps_dropped,
         noisy: Vec::new(),
@@ -2207,6 +2301,9 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         }
         let rec = settle(&norm, case, &one, &two);
         write_case(&dir, &config.name, name, case, &rec)?;
+        if no_args_name.as_deref() == Some(name.as_str()) {
+            outcome.no_args += 1;
+        }
         outcome.cases += 1;
         outcome.recorded.push(name.clone());
         if !rec.noise.is_empty() {
@@ -2234,7 +2331,7 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         let fresh_dir = dir.join(FRESH_DIR);
         let retained_reads = bases_read(&dir, &BTreeSet::new());
         let resolved = fresh_dir.canonicalize().ok();
-        if !any_base_reads(&retained_reads, &fresh_dir, resolved.as_deref()) {
+        if !any_base_reaches(&retained_reads, &fresh_dir, resolved.as_deref()) {
             let _ = std::fs::remove_dir_all(&fresh_dir);
         }
     }
@@ -2277,6 +2374,36 @@ fn read_files(base: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             (rel, bytes)
         })
         .collect()
+}
+
+/// The recorded cases that wrote a file whose name a normalizer matches (a file named by a
+/// time or an id). `app replay` pairs such a file by its normalized name; a comparison by
+/// exact path, as trycmd does for the lifted `cargo test`, cannot.
+pub(crate) fn cases_with_normalized_file_names(
+    repo: &Path,
+    config: &Config,
+) -> Result<Vec<String>> {
+    let norm = Normalizers::new(config)?;
+    let mut cases = Vec::new();
+    for entry in std::fs::read_dir(cases_dir(repo))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let folder = entry.file_name().to_string_lossy().into_owned();
+        let Some(case) = folder.strip_suffix(".out") else {
+            continue;
+        };
+        let renamed = read_files(&entry.path()).keys().any(|path| {
+            let written = path.to_string_lossy();
+            norm.apply(&written) != written
+        });
+        if renamed {
+            cases.push(case.to_string());
+        }
+    }
+    cases.sort();
+    Ok(cases)
 }
 
 fn load_spec(dir: &Path, path: &Path) -> Result<Spec> {
@@ -2666,7 +2793,7 @@ fn check(
     effects: Option<&crate::effects::EffectsConfig>,
     base: Option<&Path>,
 ) -> Result<(Vec<Problem>, Option<bool>)> {
-    let run = run_case(command, repo, &spec.case, timeout, effects, base)?;
+    let run = run_case(command, repo, &spec.case, timeout, effects, base, false)?;
     let mut problems = Vec::new();
     let status_ok = match (&spec.status, &run.status) {
         (Expect::Code(e), Status::Code(a)) => e == a,
@@ -2749,9 +2876,11 @@ fn check(
         );
     }
     if let Some(out_dir) = &spec.out_dir {
-        for (path, expected) in read_files(out_dir) {
+        let recorded = read_files(out_dir);
+        let pairs = norm.pair_files(recorded.keys(), run.files.keys());
+        for (path, expected) in recorded {
             let field = format!("file {}", path.display());
-            match run.files.get(&path) {
+            match pairs.get(&path).and_then(|other| run.files.get(other)) {
                 None => problems.push(
                     Problem::new(field, "not written\n")
                         .at(crate::mismatch::At::new("not written")),
@@ -2988,6 +3117,11 @@ fn replay_cases(opts: &ReplayOptions) -> Result<ReplayOutcome> {
         "--timeout must be at least 1 second (saved timeout_secs in {CONFIG_FILE} is 0; pass --timeout 1 or higher)"
     );
     let timeout = Duration::from_secs(timeout_secs);
+    ensure!(
+        opts.port.is_none() || config.http.is_some(),
+        "--port is for server recordings (`app record --http`), but the recording in {} is a CLI's",
+        dir.display()
+    );
     if config.http.is_some() {
         return crate::http::replay(
             &repo, &config, &norm, &command, opts.port, opts.case, timeout,
@@ -3227,6 +3361,7 @@ mod tests {
                 Duration::from_millis(200),
                 None,
                 None,
+                false,
             )
             .unwrap();
             assert!(start.elapsed() < Duration::from_secs(3), "{script}");
@@ -3290,6 +3425,7 @@ mod tests {
             effects: None,
             ready_secs: None,
             ready_request: None,
+            sandbox: false,
         })
         .unwrap();
         assert_eq!(recorded.cases, 1);
@@ -3428,6 +3564,34 @@ mod tests {
             norm.canonical("{\"b\":1,\"a\":{\"d\":2,\"c\":3}}\nplain"),
             "{\"a\":{\"c\":3,\"d\":2},\"b\":1}\nplain"
         );
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let recorded = paths(&["a.txt", "req-1.log", "req-2.log", "gone.txt"]);
+        let written = paths(&["a.txt", "req-8.log", "req-9.log", "new.txt"]);
+        assert_eq!(
+            norm.pair_files(recorded.iter(), written.iter()),
+            BTreeMap::from([
+                (PathBuf::from("a.txt"), PathBuf::from("a.txt")),
+                (PathBuf::from("req-1.log"), PathBuf::from("req-8.log")),
+                (PathBuf::from("req-2.log"), PathBuf::from("req-9.log")),
+            ])
+        );
+        // A case counts when a file it wrote is named by a normalized value, at any depth;
+        // what it printed does not matter.
+        let repo = temp_dir("normalized-names").unwrap();
+        let dir = cases_dir(&repo);
+        for (file, text) in [
+            ("named.out/logs/req-7.log", "x"),
+            ("plain.out/result.txt", "x"),
+            ("plain.out/at 2026-11-16T10:00:00Z.txt", "x"),
+            ("stdout-only.stdout", "req-9\n"),
+        ] {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let found = cases_with_normalized_file_names(&repo, &config).unwrap();
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert_eq!(found, ["named", "plain"]);
         config.normalize.push("nope".into());
         assert!(Normalizers::new(&config).is_err());
     }
@@ -3587,6 +3751,7 @@ mod tests {
             effects: None,
             ready_secs: None,
             ready_request: None,
+            sandbox: false,
         })
         .unwrap();
         let read = |name: &str| std::fs::read_to_string(recorded.dir.join(name)).unwrap();
@@ -3623,6 +3788,7 @@ mod tests {
                 effects: None,
                 ready_secs: None,
                 ready_request: None,
+                sandbox: false,
             })
             .unwrap();
             Config::load(&repo).unwrap().unwrap().name
@@ -3718,6 +3884,7 @@ mod tests {
             effects: None,
             ready_secs: None,
             ready_request: None,
+            sandbox: false,
         })
         .unwrap_err();
         let rec_msg = format!("{rec_err:#}");
@@ -3763,5 +3930,66 @@ mod tests {
         );
 
         std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    fn f64s(values: &[f64]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn float_width_knows_f32le_and_f64le() {
+        assert_eq!(float_width("f32le").unwrap(), 4);
+        assert_eq!(float_width("f64le").unwrap(), 8);
+        let err = float_width("f16le").unwrap_err().to_string();
+        assert!(err.contains("`f16le`"), "{err}");
+        assert!(err.contains("f32le") && err.contains("f64le"), "{err}");
+    }
+
+    #[test]
+    fn compare_floats_matches_equal_values_and_nan() {
+        let same = f64s(&[1.0, -2.5, 1e300]);
+        assert_eq!(compare_floats(&same, &same, 8, None), None);
+        let nan = f64s(&[f64::NAN, 3.0]);
+        assert_eq!(compare_floats(&nan, &nan, 8, None), None);
+    }
+
+    #[test]
+    fn compare_floats_names_the_first_difference_unless_the_tolerance_covers_it() {
+        let expected = f64s(&[1.0, 2.0, 3.0]);
+        let actual = f64s(&[1.0, 2.5, 3.0]);
+        let line = compare_floats(&expected, &actual, 8, None).unwrap();
+        assert!(line.starts_with("1 of 3 values differ"), "{line}");
+        assert!(
+            line.contains("first at index 1: 2 expected, 2.5 got"),
+            "{line}"
+        );
+        assert!(line.contains("max abs diff 5e-1"), "{line}");
+        assert!(line.contains("max rel diff 2e-1"), "{line}");
+        assert_eq!(compare_floats(&expected, &actual, 8, Some(0.3)), None);
+        assert!(compare_floats(&expected, &actual, 8, Some(0.1)).is_some());
+    }
+
+    #[test]
+    fn compare_floats_reads_f32le() {
+        let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let expected = f32s(&[1.5, -0.25]);
+        assert_eq!(compare_floats(&expected, &expected, 4, None), None);
+        let line = compare_floats(&expected, &f32s(&[1.5, 0.25]), 4, None).unwrap();
+        assert!(line.starts_with("1 of 2 values differ"), "{line}");
+        assert!(
+            line.contains("first at index 1: -0.25 expected, 0.25 got"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn compare_floats_reports_a_length_mismatch() {
+        let two = f64s(&[1.0, 2.0]);
+        assert_eq!(
+            compare_floats(&two, &two[..8], 8, None).as_deref(),
+            Some("2 values expected, 8 bytes got (8 bytes per value)\n")
+        );
+        // A partial value in the expected file is a mismatch too, even against itself.
+        assert!(compare_floats(&two[..12], &two[..12], 8, None).is_some());
     }
 }

@@ -53,6 +53,13 @@ command and the call, and `go` passes over a function that mostly waits (and sto
 is most of the run). An asynchronous `spawn` or `exec` waits while the thread is idle, so it
 makes nothing look hot and is not listed.
 
+**`bridge` scaffolded a function as pure that read app state through another.** Each export was
+judged by its own signature, so `instance()` stayed in Java for returning `Config` while
+`getContinuationQuery`, which calls it, was bridged with a clean `String -> String`. Plugins now
+list each export's calls, and `bridge::state_through_calls` keeps a caller of a function that hands
+over a class object, in `bridge`, `analyze` and `profile` alike. A plugin with such a reason fills
+`ExportedFn::calls` and builds the reason with `lang::uses_class`.
+
 **A bridge found no functions in a module that exports a list.** `export { a, b as c }` was not
 read. `ts/exports.rs` reads export lists; check `bridge` on a unit written that way.
 
@@ -61,6 +68,19 @@ read. `ts/exports.rs` reads export lists; check `bridge` on a unit written that 
 **Capture code tripped the project's coverage threshold.** Code `record --from-tests` appends to
 the original counted against Jest's limit. Wrap anything added to user files in
 `/* c8 ignore start */` and `/* istanbul ignore next */`.
+
+**A recording held a secret from the environment.** A recorded function that returns an
+environment variable (`os.environ.get("API_TOKEN")`) put its value into `cases.jsonl`, the file
+the workflow says to commit. `record` now fails and removes the file when it holds the value of
+a variable whose name says secret (token, password, secret, credential, API key, private key,
+8 characters or more); record with `env -u NAME`, or change the inputs.
+
+**Two Python units would not link into one front door.** Each bridged crate defines
+`PyInit__native`, and `rust/app` links units as rlibs, so the second unit made the release link
+fail with `duplicate symbol`. The module sits behind the `python-module` feature and the front
+door turns it off; after changing what a PyO3 crate defines at link time, wire two units into
+one front door and build release (a glue that never calls its crate links, as the linker drops
+it).
 
 **A test command's output corrupted the MCP stream.** The child wrote to the server's stdout.
 Send every child's stdout to stderr or a pipe, never to the MCP server's stdout.

@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::bridge::Manifest;
 use crate::harness::DiffOutcome;
+use crate::walk::Canonical;
 
 pub const RECORDED_FROM: &str = "recorded-from.json";
 pub const KNOWN_DIFFS: &str = "known-diffs.jsonl";
@@ -126,14 +127,16 @@ pub fn coverage_line(c: &Value) -> Option<String> {
         .collect();
     if files.len() > 4 {
         missed.push(format!(
-            "{} more files, listed in {RECORDED_FROM}",
-            files.len() - 4
+            "{}, listed in {RECORDED_FROM}",
+            crate::report::count(files.len() - 4, "more file")
         ));
     }
     // `{:.0}` rounds 99.9% up to `100%`, which reads as full coverage while a line never ran:
     // below 100 the share is floored, and it only prints `100%` when every line ran.
+    // A one-line unit reads "1 line", like every other count (issue #855).
     let mut line = format!(
-        "the recorded cases ran {reached} of the original's {lines} lines ({})",
+        "the recorded cases ran {reached} of the original's {} ({})",
+        crate::report::count(lines as usize, "line"),
         percent(reached, lines)
     );
     if !missed.is_empty() {
@@ -167,10 +170,12 @@ pub fn node_coverage(dir: &Path, m: &Manifest) -> Option<Value> {
         .collect();
     unit.sort();
     unit.dedup();
-    let root = m.root.canonicalize().unwrap_or_else(|_| m.root.clone());
+    // `canonical`, not `canonicalize`: on Windows the latter gives `\\?\C:\...`, which no
+    // `file:///C:/...` URL in the report would match.
+    let root = m.root.canonical().unwrap_or_else(|_| m.root.clone());
     let mut files: Vec<std::path::PathBuf> = crate::gate::with_local_imports(&m.root, unit)
         .into_iter()
-        .filter_map(|p| p.canonicalize().ok())
+        .filter_map(|p| p.canonical().ok())
         .collect();
     files.sort();
     files.dedup();
@@ -265,14 +270,10 @@ pub fn node_coverage(dir: &Path, m: &Manifest) -> Option<Value> {
     (!out.is_empty()).then(|| json!({ "lines": total, "reached": total_reached, "files": out }))
 }
 
+/// Whether a V8 `file://` URL names `real`. On Windows the URL is `file:///C:/...`, so the slash
+/// before the drive letter goes (`walk::file_url_path`) and `/` and `\` compare as separators.
 fn same_file(url: &str, real: &Path) -> bool {
-    url.strip_prefix("file://")
-        .map(|p| {
-            percent_encoding::percent_decode_str(p)
-                .decode_utf8_lossy()
-                .into_owned()
-        })
-        .is_some_and(|p| Path::new(&p) == real)
+    crate::walk::file_url_path(url, real).is_some_and(|p| Path::new(&p) == real)
 }
 
 fn spans(lines: impl Iterator<Item = usize>) -> String {
@@ -476,6 +477,38 @@ pub fn apply_known(mut outcome: DiffOutcome, entries: &[Value]) -> DiffOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_coverage_line_counts_one_line_in_the_singular() {
+        assert_eq!(
+            coverage_line(&json!({"lines": 1, "reached": 1})).as_deref(),
+            Some("the recorded cases ran 1 of the original's 1 line (100%)")
+        );
+        assert_eq!(
+            coverage_line(&json!({"lines": 4, "reached": 3})).as_deref(),
+            Some("the recorded cases ran 3 of the original's 4 lines (75%)")
+        );
+    }
+
+    #[test]
+    fn the_coverage_line_counts_one_more_file_in_the_singular() {
+        let line = |n: usize| {
+            let files: Vec<_> = (1..=n)
+                .map(|i| json!({"file": format!("src/f{i}.ts"), "lines": 10, "reached": 9, "missed": "3"}))
+                .collect();
+            coverage_line(&json!({"lines": 10 * n, "reached": 9 * n, "files": files})).unwrap()
+        };
+        let five = line(5);
+        assert!(
+            five.contains("; 1 more file, listed in recorded-from.json"),
+            "{five}"
+        );
+        let six = line(6);
+        assert!(
+            six.contains("; 2 more files, listed in recorded-from.json"),
+            "{six}"
+        );
+    }
 
     fn outcome() -> DiffOutcome {
         DiffOutcome {

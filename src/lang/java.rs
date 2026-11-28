@@ -435,7 +435,7 @@ fn java_to_ts_inner(t: &str, in_param: bool) -> Result<String, String> {
         "Stream" | "Iterator" | "IntStream" => {
             return Err(format!("uses `{head}`, a lazy sequence"));
         }
-        other => return Err(format!("uses the class `{other}`")),
+        other => return Err(super::uses_class(other)),
     })
 }
 
@@ -617,6 +617,9 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
                     signature.join(", ")
                 )),
                 blocker,
+                calls: method
+                    .child_by_field_name("body")
+                    .map_or_else(Vec::new, |body| calls(body, source, &class_name)),
                 ..Default::default()
             });
         }
@@ -632,6 +635,34 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
             f.blocker = Some(super::OVERLOADED.into());
         }
     }
+    out
+}
+
+/// The methods a body of `class` calls, as `Owner.name`: `class.name` for an unqualified call,
+/// else through the class it names (`Config.instance()`, `mini.Config.instance()`). A call on the
+/// result of another call names no export and is left out.
+fn calls(body: Node, source: &str, class: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    syntax::walk(body, |node| {
+        if node.kind() != "method_invocation" {
+            return;
+        }
+        let Some(name) = node.child_by_field_name("name") else {
+            return;
+        };
+        let name = text(name, source);
+        let call = match node.child_by_field_name("object") {
+            None => format!("{class}.{name}"),
+            Some(object) if matches!(object.kind(), "identifier" | "field_access") => {
+                let owner: String = text(object, source).split_whitespace().collect();
+                format!("{owner}.{name}")
+            }
+            Some(_) => return,
+        };
+        if !out.contains(&call) {
+            out.push(call);
+        }
+    });
     out
 }
 
@@ -860,5 +891,70 @@ public class Totals {
                 .unwrap_err()
                 .contains("unordered collection")
         );
+    }
+
+    #[test]
+    fn a_stripped_keyword_needs_whitespace_after_it() {
+        // The keyword must start the text and be followed by whitespace (a tab counts); the
+        // caller gets the rest with that whitespace trimmed.
+        for (s, kw, expected) in [
+            ("static int x", "static", Some("int x")),
+            ("static\tint x", "static", Some("int x")),
+            ("static  int x", "static", Some("int x")),
+            ("final List<String> xs", "final", Some("List<String> xs")),
+            // A longer word that merely starts with the keyword is not that keyword.
+            ("statical", "static", None),
+            ("finalize", "final", None),
+            // A keyword at the end of the line has no whitespace after it.
+            ("static", "static", None),
+            ("int x", "static", None),
+        ] {
+            assert_eq!(strip_kw(s, kw), expected, "{s}");
+        }
+    }
+
+    #[test]
+    fn only_an_unqualified_or_java_util_set_is_the_jdks() {
+        // An unqualified name is the JDK's: the project would have to qualify its own class.
+        assert!(jdk_set("Set"));
+        assert!(jdk_set("TreeSet"));
+        // So is anything under `java.util`, whatever the set is called.
+        assert!(jdk_set("java.util.Set"));
+        assert!(jdk_set("java.util.TreeSet"));
+        // Any other package is the project's own, even when the last segment is `Set`.
+        assert!(!jdk_set("com.example.Set"));
+        assert!(!jdk_set("com.google.common.collect.ImmutableSet"));
+        assert!(!jdk_set("acme.util.TreeSet"));
+    }
+
+    #[test]
+    fn a_package_line_names_the_dotted_package() {
+        let src = "package a.b.c;\n\npublic class C {}\n";
+        let tree = syntax::parse(&language(), src).unwrap();
+        assert_eq!(
+            package_name_in(tree.root_node(), src).as_deref(),
+            Some("a.b.c")
+        );
+
+        // A one-segment package is named the same way.
+        let src = "package acme;\nclass C {}\n";
+        let tree = syntax::parse(&language(), src).unwrap();
+        assert_eq!(
+            package_name_in(tree.root_node(), src).as_deref(),
+            Some("acme")
+        );
+
+        // Comments before the declaration do not hide it.
+        let src = "// header\n/* block */\npackage a.b;\nclass C {}\n";
+        let tree = syntax::parse(&language(), src).unwrap();
+        assert_eq!(
+            package_name_in(tree.root_node(), src).as_deref(),
+            Some("a.b")
+        );
+
+        // The default package has no package line, so there is no name to report.
+        let src = "public class C {}\n";
+        let tree = syntax::parse(&language(), src).unwrap();
+        assert_eq!(package_name_in(tree.root_node(), src), None);
     }
 }
